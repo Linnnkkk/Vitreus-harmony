@@ -25,7 +25,9 @@ test('native close is silent before panel creation and after open; user close no
   assert.equal(messages, 1);
 });
 for (const name of ['LocalWeb', 'Index']) {
-  const guards = [...source(name).matchAll(/if \(event.targetUrl.toLowerCase\(\).startsWith\('vitreus:'\)\) \{[\s\S]*?\n\s*\}/g)].map(m => m[0]);
+  const popupSource = name === 'LocalWeb' ? fs.readFileSync(
+    path.join(__dirname, '../entry/src/main/ets/common/LocalNotePopup.ets'), 'utf8') : '';
+  const guards = [...(source(name) + popupSource).matchAll(/if \(event.targetUrl.toLowerCase\(\).startsWith\('vitreus:'\)\) \{[\s\S]*?\n\s*\}/g)].map(m => m[0]);
   test(name + ' main and chained popups reject internal URLs without affecting external/OAuth URLs', () => {
     assert.equal(guards.length, 2);
     for (const guard of guards) {

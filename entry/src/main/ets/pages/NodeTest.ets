@@ -18,28 +18,17 @@ import { QuickCapture } from '../common/QuickCapture';
 import { VaultRootSettings } from '../common/VaultRootSettings';
 import { SuccessCheck } from '../components/SuccessCheck';
 import { WebDavSettings, WebDavConfig } from '../common/WebDavSettings';
-import { WebDavCredentialStore } from '../common/WebDavCredentialStore';
+import { WebDavRuntime } from '../common/WebDavRuntime';
 import { VipService } from '../common/VipService';
 import { WebDavMount } from '../common/WebDavMount';
 import { OpenMarkdown } from '../common/OpenMarkdown';
+import { IGNIS_BUNDLE_VER, IgnisBundle } from '../common/IgnisBundle';
+import { CaptureNode } from '../common/CaptureNode';
 import { http } from '@kit.NetworkKit';
-
-interface WebDavRuntimeVault {
-  id: string;
-  url: string;
-  username: string;
-  password: string;
-}
-
-interface WebDavRuntimeConfig {
-  vaults: WebDavRuntimeVault[];
-}
 
 const IGNIS_PORT = 6791;
 const IGNIS_URL = `http://127.0.0.1:${IGNIS_PORT}`;
-// ignis bundle 构建号：每次重打 ignis-server.zip 必须同步改这里
-// v3=server app:// 代理修复；v4=shim 层 app:// 同源改写（双保险）
-const IGNIS_BUNDLE_VER = 'v79-0.9.0-mod.4';
+// ignis bundle 构建号见 common/IgnisBundle（速记冷启动本地服务也要核对）
 
 // Obsidian 组件包官方直链（GitHub releases）。与 IGNIS_BUNDLE_VER 适配版本及页面
 // 页面"支持 1.12.7 – 1.15.0"文案联动，升级时同步改。合规口径（2026-09-16）：仅作
@@ -72,6 +61,7 @@ struct NodeTest {
   private starting: boolean = false;
   private startupPending: boolean = false;
   private navigationStarted: boolean = false;
+  private resumeReadyNavigation: boolean = false;
   private pickerActive: boolean = false;
 
   private isCurrent(generation: number): boolean {
@@ -98,12 +88,12 @@ struct NodeTest {
       return;
     }
     const generation = this.generation;
-    this.readyTimer = setTimeout(() => {
+    const timer = setTimeout(() => {
+      if (!this.isCurrent(generation) || this.readyTimer !== timer) { return; }
       this.readyTimer = -1;
-      if (this.isCurrent(generation)) {
-        this.enterReadyPage();
-      }
+      this.enterReadyPage();
     }, delay);
+    this.readyTimer = timer;
   }
 
   // 释放 rawfile 到沙箱文件（通用版；getRawFileContent 是异步的，整体 async）
@@ -128,7 +118,7 @@ struct NodeTest {
         const child = path + '/' + names[i];
         let isDir = false;
         try {
-          const stat = fs.statSync(child);
+          const stat = fs.lstatSync(child);
           isDir = stat.isDirectory();
         } catch (e) { /* stat 不到当文件删 */ }
         if (isDir) {
@@ -141,16 +131,81 @@ struct NodeTest {
     } catch (e) { /* 目录不存在，直接过 */ }
   }
 
-  // 递归建目录（这版 SDK 的 mkdirSync 第二参数是 boolean）
-  private ensureDir(path: string): void {
-    const parts = path.split('/');
-    let cur = '';
-    for (let i = 0; i < parts.length; i++) {
-      if (parts[i] === '') { cur = '/'; continue; }
-      cur = cur === '/' ? '/' + parts[i] : cur + '/' + parts[i];
-      if (!fs.accessSync(cur)) {
-        fs.mkdirSync(cur);
+  private restoreObsidianAssets(targetDir: string): void {
+    const backupDir = targetDir + '.backup';
+    if (!fs.accessSync(targetDir) && fs.accessSync(backupDir)) {
+      fs.renameSync(backupDir, targetDir);
+    }
+  }
+
+  private copyObsidianArchive(uri: string, dst: string): void {
+    const src = fs.openSync(uri, fs.OpenMode.READ_ONLY);
+    try {
+      const stat = fs.statSync(src.fd);
+      const size = stat.size;
+      if (!stat.isFile() || size <= 0) { throw new Error('组件包为空或不是文件'); }
+      const out = fs.openSync(dst, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+      try {
+        const buf = new ArrayBuffer(4 * 1024 * 1024);
+        let copied = 0;
+        while (copied < size) {
+          const chunk = Math.min(size - copied, buf.byteLength);
+          const rd = fs.readSync(src.fd, buf, { length: chunk });
+          if (rd <= 0 || rd > chunk) { throw new Error('组件包读取不完整'); }
+          const written = fs.writeSync(out.fd, buf, { length: rd });
+          if (written !== rd) { throw new Error('组件包写入不完整'); }
+          copied += written;
+        }
+        if (fs.statSync(src.fd).size !== size || fs.statSync(out.fd).size !== size) {
+          throw new Error('组件包大小校验失败');
+        }
+        fs.fsyncSync(out.fd);
+      } finally {
+        fs.closeSync(out);
       }
+    } finally {
+      fs.closeSync(src);
+    }
+  }
+
+  private installedObsidianAssets(targetDir: string): boolean {
+    if (fs.accessSync(targetDir + '/obsidian.asar') || fs.accessSync(targetDir + '/obsidian.asar.gz')) {
+      return false;
+    }
+    const index = targetDir + '/index.html';
+    if (!fs.accessSync(index)) { return false; }
+    const stat = fs.statSync(index);
+    return stat.isFile() && stat.size > 0;
+  }
+
+  private replaceObsidianAssets(uri: string, targetDir: string, dstName: string): void {
+    const stageDir = targetDir + '.staging';
+    const backupDir = targetDir + '.backup';
+    const discardedDir = targetDir + '.discarded';
+    this.rmDirRecursive(stageDir);
+    fs.mkdirSync(stageDir);
+    try {
+      this.copyObsidianArchive(uri, stageDir + '/' + dstName);
+      if (fs.accessSync(targetDir)) {
+        if (!fs.accessSync(backupDir) && this.installedObsidianAssets(targetDir)) {
+          fs.renameSync(targetDir, backupDir);
+        } else {
+          // Move the entire unverified candidate away so an interrupted removal cannot leave a partial index behind.
+          this.rmDirRecursive(discardedDir);
+          fs.renameSync(targetDir, discardedDir);
+        }
+      }
+      try {
+        fs.renameSync(stageDir, targetDir);
+      } catch (e) {
+        // If the restore also fails, bundled Ignis can retry it on cold startup.
+        this.restoreObsidianAssets(targetDir);
+        throw e as Error;
+      }
+      // Only bundled Ignis retires the backup after unpacking and validation.
+    } finally {
+      this.rmDirRecursive(stageDir);
+      this.rmDirRecursive(discardedDir);
     }
   }
 
@@ -163,72 +218,8 @@ struct NodeTest {
   }
 
   private deployIgnisFiles(): Promise<string> {
-    const context = getContext(this) as common.UIAbilityContext;
-    const filesDir: string = context.filesDir;
-    const ignisDir = filesDir + '/ignis';
-    const entryScript = ignisDir + '/apps/ignis-server/server/index.js';
-    const stampedVer = filesDir + '/ignis-bundle-ver.txt';
-    const BUNDLE_VER = IGNIS_BUNDLE_VER;
-
-    return new Promise<string>((resolve, reject) => {
-      const needDeploy = (): boolean => {
-        // 冷启动也只凭版本戳判断（戳在解压完成后最后一步才写，半途被杀不会留下假戳）。
-        // 旧逻辑每次冷启动都清目录重解压 ~2s+，是冷启动慢的一大块；
-        // 代价：同一 IGNIS_BUNDLE_VER 下改了 zip 内容不会自动重部署——改 bundle 必须改版本串。
-        if (!fs.accessSync(entryScript)) {
-          return true;
-        }
-        // 已部署但版本戳缺失或不匹配 → 重部署
-        try {
-          if (!fs.accessSync(stampedVer)) {
-            return true;
-          }
-          const f = fs.openSync(stampedVer, fs.OpenMode.READ_ONLY);
-          const st = fs.statSync(stampedVer);
-          const buf = new ArrayBuffer(st.size);
-          const n = fs.readSync(f.fd, buf);
-          fs.closeSync(f);
-          const deployed = String.fromCharCode(...new Uint8Array(buf.slice(0, n))).trim();
-          if (deployed !== BUNDLE_VER) {
-            console.info('[NodeTest] bundle stale: ' + deployed + ' != ' + BUNDLE_VER + ', redeploy');
-            return true;
-          }
-          return false;
-        } catch (e) {
-          return true;
-        }
-      };
-
-      if (!needDeploy()) {
-        resolve(entryScript);
-        return;
-      }
-      this.typeStatus('部署 ignis bundle ' + BUNDLE_VER + '（解压中）…');
-      // 清旧目录（升级路径），再解新
-      this.rmDirRecursive(ignisDir);
-      const zipPath = filesDir + '/ignis-server.zip';
-      this.releaseRawFile('ignis-server.zip', zipPath).then(() => {
-        this.ensureDir(ignisDir);
-        zlib.decompressFile(zipPath, ignisDir, (err: BusinessError) => {
-          if (err !== null) {
-            this.typeStatus('ignis 解压失败: ' + JSON.stringify(err));
-            reject(err);
-            return;
-          }
-          // 写版本戳
-          try {
-            const vf = fs.openSync(stampedVer, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
-            fs.writeSync(vf.fd, BUNDLE_VER);
-            fs.closeSync(vf);
-          } catch (e) { /* 戳失败下次会重部署，无碍 */ }
-          console.info('[NodeTest] ignis deployed (' + BUNDLE_VER + ') to ' + ignisDir);
-          resolve(entryScript);
-        });
-      }).catch((e: BusinessError) => {
-        this.typeStatus('释放 ignis 包失败: ' + JSON.stringify(e));
-        reject(e);
-      });
-    });
+    // 与速记/卡片冷启动共用同一份部署逻辑（common/IgnisBundle）
+    return IgnisBundle.deployFiles(getContext(this) as common.UIAbilityContext, (msg: string) => { this.typeStatus(msg); });
   }
 
   // 用户导入 Obsidian 资源：官方 releases 的两种自备格式（合规红线：app 不分发内容）
@@ -239,10 +230,12 @@ struct NodeTest {
   // 探测、settings popout 守卫等），1.13+ 缺失的 unpacked i18n 由 server 内置兜底
   // 路由补齐（vitreus i18nFallback），单 asar/asar.gz 均可导入。两端真机验证通过。
   private importObsidianAssets(): void {
+    if (this.pickerActive || this.importTimer !== -1) { return; }
     const generation = this.generation;
     try {
       const docSelect = new picker.DocumentViewPicker();
       this.pickerActive = true;
+      AppStorage.setOrCreate('nodeComponentPickerActive', true);
       docSelect.select({
         maxSelectNumber: 1,
         fileSuffixFilters: ['gz', 'asar']
@@ -255,35 +248,11 @@ struct NodeTest {
         const context = getContext(this) as common.UIAbilityContext;
         const filesDir: string = context.filesDir;
         const targetDir = filesDir + '/obsidian-assets';
-        // 清旧再解（支持升级重导）
-        this.rmDirRecursive(targetDir);
-        this.ensureDir(targetDir);
-
-        // 目标名统一：.asar.gz → obsidian.asar.gz；.asar → obsidian.asar
-        let dstName = 'obsidian.asar';
-        if (uri.endsWith('.gz')) {
-          dstName = 'obsidian.asar.gz';
-        }
+        const dstName = uri.endsWith('.gz') ? 'obsidian.asar.gz' : 'obsidian.asar';
 
         this.typeStatus('拷贝 ' + dstName + '…');
         try {
-          const srcFile = fs.openSync(uri, fs.OpenMode.READ_ONLY);
-          const stat = fs.statSync(uri);
-          const dst = targetDir + '/' + dstName;
-          const out = fs.openSync(dst, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
-          const buf = new ArrayBuffer(4 * 1024 * 1024);
-          let copied = 0;
-          let remaining = stat.size;
-          while (remaining > 0) {
-            const chunk = Math.min(remaining, buf.byteLength);
-            const rd = fs.readSync(srcFile.fd, buf, { length: chunk });
-            if (rd <= 0) { break; }
-            fs.writeSync(out.fd, buf, { length: rd });
-            copied += rd;
-            remaining -= rd;
-          }
-          fs.closeSync(out);
-          fs.closeSync(srcFile);
+          this.replaceObsidianAssets(uri, targetDir, dstName);
           this.typeStatus('导入完成');
           // 这里只完成组件源包复制，index.html 由下次 Node 启动解包后生成。
           this.hasAssetsSnapshot = this.hasObsidianAssets();
@@ -302,9 +271,12 @@ struct NodeTest {
       }).catch((e: BusinessError) => {
         this.pickerActive = false;
         this.typeStatus('未选择文件');
+      }).finally(() => {
+        if (this.isCurrent(generation)) { AppStorage.setOrCreate('nodeComponentPickerActive', false); }
       });
     } catch (e) {
       this.pickerActive = false;
+      AppStorage.setOrCreate('nodeComponentPickerActive', false);
       this.typeStatus('导入异常: ' + JSON.stringify(e));
     }
   }
@@ -313,7 +285,9 @@ struct NodeTest {
   private hasObsidianAssets(): boolean {
     try {
       const context = getContext(this) as common.UIAbilityContext;
-      return fs.accessSync(context.filesDir + '/obsidian-assets/index.html');
+      const targetDir = context.filesDir + '/obsidian-assets';
+      // Bundled Ignis owns on-disk recovery. A pending archive is never ready.
+      return this.installedObsidianAssets(targetDir);
     } catch (e) {
       return false;
     }
@@ -390,11 +364,24 @@ struct NodeTest {
                 this.pendingCustomRoot = '';
               }
               if (!this.webReady) {
+                // Native startup may fall back from Download to the app sandbox.
+                // Publish the directory Node actually uses, not the picker candidate.
+                if (raw.includes('[cpp] vault root -> sandbox (')) {
+                  const ctx = getContext(this) as common.UIAbilityContext;
+                  const sandboxRoot = ctx.filesDir + '/vaults';
+                  if (sandboxRoot !== AppStorage.get<string>('vaultRootPath')) {
+                    QuickCapture.saveVaultRoot(ctx, sandboxRoot);
+                  }
+                }
                 this.webReady = true;
                 // 标记 server 就绪（重进本页时直接跳全屏，不再傻等状态文件）
                 AppStorage.setOrCreate('ignisReady', true);
                 // 没导资源：留在引导页（首页会 500，等用户导入后自动重启）
                 if (!this.hasAssetsSnapshot) {
+                  if (raw.includes('[vitreus-asar] extract failed:')) {
+                    this.showStartupManagement();
+                    this.typeStatus('组件包解包失败，请重新导入');
+                  }
                   return;
                 }
                 // 从「更换组件包」进来：服务刚启动也要停在导入页，不能自动跳进本地库
@@ -422,6 +409,15 @@ struct NodeTest {
     }
   }
 
+  private useReadyServer(): void {
+    this.webReady = true;
+    if (this.forcedImport) {
+      this.typeStatus('选择新的 Obsidian 安装包导入');
+    } else if (this.hasObsidianAssets()) {
+      this.scheduleReadyPage(300);
+    }
+  }
+
   private async startNode(): Promise<void> {
     if (!this.pageAlive || !this.bgVisible || this.starting || this.navigationStarted) { return; }
     this.startupPending = false;
@@ -431,7 +427,33 @@ struct NodeTest {
       const context = getContext(this) as common.UIAbilityContext;
       const filesDir: string = context.filesDir;
       const statusPath = filesDir + '/node-status.txt';
-      try { fs.unlinkSync(statusPath); } catch (e) { /* 没有就算了 */ }
+
+      // 速记浮层正在冷启动本地服务（Templater 模板用）：等它结束；成功就直接进库，不再启动第二次
+      const captureStart = CaptureNode.inFlight();
+      if (captureStart !== null) {
+        this.typeStatus('正在启动本地服务…');
+        await captureStart;
+        if (!this.isCurrent(generation)) { return; }
+        if (this.serverAlive()) {
+          this.useReadyServer();
+          return;
+        }
+      }
+
+      // 卡片刷新/小窗/速记已在本进程启动过 Node 但还没确认就绪（比如启动较慢）：
+      // 不能再启动第二次（C++ 拒绝二次初始化），探测到它在服务就直接进库
+      if (!this.serverAlive() && AppStorage.get<boolean>('webDavRuntimeStarted') === true && !this.reimportPending() &&
+        !this.forcedImport) {
+        this.typeStatus('正在连接本地服务…');
+        const adopted = await CaptureNode.adoptRunning(context);
+        if (!this.isCurrent(generation)) { return; }
+        if (adopted) {
+          this.useReadyServer();
+          return;
+        }
+        this.startPolling(statusPath);
+        return;
+      }
 
       // Node 进程已活 + bundle 过期 → 自动重启 app 加载新版本（免手动杀）
       if (this.serverAlive() && this.bundleStale()) {
@@ -443,7 +465,7 @@ struct NodeTest {
       // 重导入场景：ignisReady 刚被导入流程清掉（false），但 Node 进程其实还活——
       // C++ 防重入会拒二次 init，必须重启进程才能让 server 重新解包新 asar
       if (!this.serverAlive() && AppStorage.get<boolean>('ignisReady') === false
-        && this.hasObsidianAssets() && this.webReady === false && this.reimportPending()) {
+        && this.webReady === false && this.reimportPending()) {
         this.typeStatus('新资源将在重启后生效…');
         this.showImportDialog();
         return;
@@ -460,55 +482,59 @@ struct NodeTest {
       //    失败返回空串 → C++ 退回应用沙箱 filesDir/vaults
       const rootConfig = VaultRootSettings.load(context);
       const configuredRoot = rootConfig.uri !== '' ? await VaultRootSettings.activate(rootConfig.uri) : '';
+      if (!this.isCurrent(generation)) { return; }
+      if (!this.bgVisible) { this.startupPending = true; return; }
+      if (rootConfig.uri !== '' && configuredRoot === '') {
+        throw new Error('无法访问已选笔记库目录，请在设置中重新授权');
+      }
       const vaultRoot = configuredRoot !== '' ? configuredRoot : await this.ensureVaultRootAsync();
       if (!this.isCurrent(generation)) { return; }
       if (!this.bgVisible) { this.startupPending = true; return; }
-      // 记住落点：分享速记/小组件必须写进同一个 VAULT_ROOT（冷启动也要能读到）
-      // 双写 AppStorage + 沙箱文件；picker 失败时 C++ 会退回沙箱 filesDir/vaults，同步记录之
-      // Custom roots are not published to capture until native startup confirms them.
-      if (configuredRoot === '') {
-        QuickCapture.saveVaultRoot(context, vaultRoot !== '' ? vaultRoot : filesDir + '/vaults');
-      }
       // Always pass an explicit runtime configuration: an absent/disabled
       // setting must not revive a stale on-disk remote-vaults.json.
-      let webDavRuntime: string = '{"vaults":[]}';
-      let webDav: WebDavConfig | undefined = undefined;
-      try {
-        webDav = WebDavSettings.load(context);
-      } catch (e) {
-        // 配置读不出来就按未配置处理，本地库照常使用；需要用户在设置页重新保存连接
-      }
-      if (webDav !== undefined && webDav.enabled && !VipService.isVip()) {
+      let webDav: WebDavConfig[] = [];
+      try { webDav = WebDavSettings.list(context); } catch (e) { /* Local vaults remain available. */ }
+      if (webDav.some((config: WebDavConfig) => config.enabled) && !VipService.isVip()) {
         this.typeStatus('正在确认 WebDAV 会员权益…');
         await VipService.restore(context);
         if (!this.isCurrent(generation)) { return; }
         if (!this.bgVisible) { this.startupPending = true; return; }
       }
-      if (webDav !== undefined && webDav.enabled && !VipService.isVip()) {
-        throw new Error('WebDAV 远程库是会员功能，请先开通或恢复会员权益；也可关闭 WebDAV 后使用本地库');
+      const webDavRuntime = await WebDavRuntime.prepare(context);
+      if (!this.isCurrent(generation)) { return; }
+      if (!this.bgVisible) { this.startupPending = true; return; }
+      // Recheck after async preparation and before touching any state owned by the running Node.
+      // CaptureNode uses the same synchronous guard before it starts native Node.
+      if (this.serverAlive()) {
+        this.useReadyServer();
+        return;
       }
-      if (webDav !== undefined && webDav.enabled && VipService.isVip()) {
-        const credential = await WebDavCredentialStore.load(webDav.credentialId);
+      if (AppStorage.get<boolean>('webDavRuntimeStarted') === true) {
+        const concurrentStart = CaptureNode.inFlight();
+        if (concurrentStart !== null) { await concurrentStart; }
         if (!this.isCurrent(generation)) { return; }
-        if (!this.bgVisible) { this.startupPending = true; return; }
-        if (credential === undefined) { throw new Error('WebDAV 凭据不可用，请重新保存远程笔记库设置'); }
-        const remoteVault: WebDavRuntimeVault = { id: webDav.vaultName, url: webDav.url,
-          username: credential.user, password: credential.pwd };
-        const runtimeConfig: WebDavRuntimeConfig = { vaults: [remoteVault] };
-        webDavRuntime = JSON.stringify(runtimeConfig);
+        if (this.serverAlive()) {
+          this.useReadyServer();
+        } else {
+          this.startPolling(statusPath);
+        }
+        return;
       }
-      if (!this.isCurrent(generation) || !this.bgVisible) { this.startupPending = true; return; }
+      // Publish the default candidate only when this page owns startup. The native log can correct it.
+      if (configuredRoot === '') {
+        QuickCapture.saveVaultRoot(context, vaultRoot !== '' ? vaultRoot : filesDir + '/vaults');
+      }
       // 换了笔记库位置：先清空 AI 授权再启动本地服务
       if (VaultRootSettings.resetAiGrantsIfRootChanged(filesDir, rootConfig.uri)) {
         console.info('[NodeTest] vault root changed, AI vault grants cleared');
       }
+      try { fs.unlinkSync(statusPath); } catch (e) { /* 没有就算了 */ }
       this.pendingCustomRoot = configuredRoot;
       AppStorage.setOrCreate('nodeVaultConfigUri', rootConfig.uri);
-      startNodeServer(entryScript, statusPath, vaultRoot, webDavRuntime, configuredRoot !== '');
+      startNodeServer(entryScript, statusPath, vaultRoot, webDavRuntime.json, configuredRoot !== '');
       // Track the configuration actually handed to this process; saved settings may change later.
       AppStorage.setOrCreate('webDavRuntimeStarted', true);
-      AppStorage.setOrCreate('webDavRuntimeKey', webDav !== undefined && webDav.enabled ?
-        WebDavSettings.connectionKey(webDav) : '');
+      AppStorage.setOrCreate('webDavRuntimeKey', webDavRuntime.key);
 
       this.typeStatus('正在启动，可展开下方日志查看进度');
       this.startPolling(statusPath);
@@ -548,41 +574,61 @@ struct NodeTest {
   }
 
   private async enterReadyPage(): Promise<void> {
-    if (!this.pageAlive || this.navigationStarted) { return; }
+    if (!this.pageAlive || this.navigationStarted || this.forcedImport) { return; }
+    if (!this.bgVisible) { this.resumeReadyNavigation = true; return; }
+    this.webReady = true;
     this.navigationStarted = true;
     this.clearReadyTimer();
     const generation = this.generation;
-    const mode = AppStorage.get<string>('bootMode');
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
-      let savedWebDav: WebDavConfig | undefined = undefined;
-      try { savedWebDav = WebDavSettings.load(context); } catch (e) { /* Existing verifier reports invalid configuration. */ }
-      if (savedWebDav !== undefined && WebDavSettings.needsRestart(savedWebDav)) {
-        this.navigationStarted = false;
-        this.typeStatus('WebDAV 设置待生效，请重启应用');
-        RestartPrompt.show(context, '连接设置待生效', '当前服务仍在使用原连接，重启后会应用已保存的设置。', () => {}, () => {
-          if (this.pageAlive) { this.typeStatus('请从系统最近任务中划掉应用，再重新打开'); }
-        });
-        return;
-      }
-      // 远程库关闭时直接进本地：不校验远程、不恢复上次的远程库，也不等它超时。
-      const webDavOff = savedWebDav !== undefined && !savedWebDav.enabled;
+      let configs: WebDavConfig[] = [];
+      let unreadableWebDav = false;
+      try { configs = WebDavSettings.list(context); } catch (e) { unreadableWebDav = true; }
+      const vip = VipService.isVip();
+      const mounted = configs.filter((config: WebDavConfig) => vip && config.enabled && !WebDavSettings.needsRestart(config));
+      const webDavOff = unreadableWebDav || (configs.length > 0 && mounted.length === 0);
       if (webDavOff) {
         // ignis 会优先用自己记住的上次库；远程库已关闭时必须显式指定本地库，
         // 否则它会先去初始化那个已不存在的远程库，失败后才回到库选择界面。
+        const localId = await this.firstLocalVaultId();
+        if (!this.isCurrent(generation)) { return; }
         AppStorage.setOrCreate('webDavPreferLocal', true);
-        AppStorage.setOrCreate('webDavLocalVault', await this.firstLocalVaultId());
+        AppStorage.setOrCreate('webDavLocalVault', localId);
       }
+      const requested = OpenMarkdown.parseRequest(AppStorage.get<string>('openRequest'));
+      const mode = AppStorage.get<string>('bootMode');
+      const localMode = mode !== 'remote' && mode !== 'ai' && mode !== 'srv';
+      const targetConfig = requested?.kind === 'webdav'
+        ? mounted.find((config: WebDavConfig) => config.vaultName === requested.vault &&
+          WebDavSettings.fingerprint(config) === requested.webDavFingerprint)
+        : requested === undefined && localMode ? mounted.find((config: WebDavConfig) => config.autoOpenPending === true) : undefined;
       let remoteId = '';
-      if (!webDavOff) {
-        // 已启用时保持原有严格校验：挂载不可用要提示，不能静默换成本地库。
-        remoteId = await WebDavMount.verify(context);
+      if (targetConfig !== undefined) {
+        try { remoteId = await WebDavMount.verify(targetConfig); } catch (e) {
+          if (this.isCurrent(generation) && this.bgVisible) {
+            const message = (e as Error).message;
+            if (message.includes('本地已有同名笔记库')) { this.showNameClashDialog(message); }
+            else { this.getUIContext().getPromptAction().showToast({ message: message }); }
+          }
+        }
       }
       if (!this.isCurrent(generation)) { return; }
-      if (!this.bgVisible) { this.navigationStarted = false; return; }
-      // Only the first local entry after explicitly enabling WebDAV selects it.
-      const autoOpen = mode !== 'remote' && mode !== 'ai' && mode !== 'srv' &&
-        savedWebDav?.enabled === true && savedWebDav.autoOpenPending === true && remoteId !== '';
+      if (!this.bgVisible) {
+        this.navigationStarted = false;
+        this.resumeReadyNavigation = true;
+        return;
+      }
+      await ServiceRestore.once(context);
+      if (!this.isCurrent(generation)) { return; }
+      if (!this.bgVisible) {
+        this.navigationStarted = false;
+        this.resumeReadyNavigation = true;
+        return;
+      }
+      // Only the first local entry after explicitly enabling this WebDAV vault selects it.
+      const autoOpen = requested === undefined && targetConfig?.autoOpenPending === true && remoteId !== '' &&
+        WebDavSettings.runtimeMatches(context.filesDir, remoteId, WebDavSettings.fingerprint(targetConfig));
       AppStorage.setOrCreate('webDavOpenVault', autoOpen ? remoteId : '');
       // 「用 Vitreus 打开」：本地库/WebDAV 库都在本机服务里，直接指定要进的库。
       const open = OpenMarkdown.parseRequest(AppStorage.get<string>('openRequest'));
@@ -593,7 +639,8 @@ struct NodeTest {
         AppStorage.setOrCreate('webDavOpenVault', '');
         openLocal = true;
       } else if (open !== undefined && open.kind === 'webdav') {
-        if (remoteId !== '') {
+        if (remoteId !== '' && open.vault === remoteId &&
+          WebDavSettings.runtimeMatches(context.filesDir, remoteId, open.webDavFingerprint ?? '')) {
           AppStorage.setOrCreate('webDavOpenVault', remoteId);
           openLocal = true;
         } else {
@@ -601,8 +648,6 @@ struct NodeTest {
           AppStorage.setOrCreate('openRequest', '');
         }
       }
-      await ServiceRestore.once(context);
-      if (!this.isCurrent(generation)) { return; }
       await router.replaceUrl({ url: openLocal ? 'pages/LocalWeb' : mode === 'remote' ? 'pages/Index' : (mode === 'ai' ? 'pages/AiConnectPage' : (mode === 'srv' ? 'pages/LanServerPage' : 'pages/LocalWeb')) });
     } catch (e) {
       if (this.isCurrent(generation)) {
@@ -692,6 +737,7 @@ struct NodeTest {
       AppStorage.setOrCreate('forceImportPage', false);
       this.forcedImport = true;
     }
+    AppStorage.setOrCreate('nodeForcedImportPage', this.forcedImport);
     // 冷启动（进程刚建）：无条件走部署链——彻底保证 bundle 与 app 一致，
     // 不再依赖版本戳对不对得上（之前戳恰好相等+进程热活把旧 bundle 骗过关）。
     // 进程内热活（从 LocalWeb 返回）：跳过部署直接回全屏（Node 单次防重入，动了也白动）
@@ -742,9 +788,12 @@ struct NodeTest {
   }
 
   aboutToDisappear() {
+    AppStorage.setOrCreate('nodeForcedImportPage', false);
+    AppStorage.setOrCreate('nodeComponentPickerActive', false);
     this.pickerActive = false;
     this.onPageHide();
     this.startupPending = false;
+    this.resumeReadyNavigation = false;
   }
 
 
@@ -760,7 +809,7 @@ struct NodeTest {
       AppStorage.setOrCreate('reimportPending', true);
     }, () => {
       if (this.pageAlive) { this.typeStatus('请从系统最近任务中划掉应用，再重新打开'); }
-    });
+    }, true);
   }
 
   // 状态文案打字机：逐字浮现（18ms/字），工程质感；"完成"类文案收尾给双脉冲触觉
@@ -800,6 +849,10 @@ struct NodeTest {
     this.pageAlive = true;
     this.bgVisible = true;
     this.resumePendingStartup();
+    if (this.resumeReadyNavigation) {
+      this.resumeReadyNavigation = false;
+      this.scheduleReadyPage(180);
+    }
     // 回页恢复轮询（进全屏 Web 时父页不销毁但 onHide 已停表，此处幂等重启）
     if (this.statusPath !== '' && this.pollTimer === -1) {
       this.startPolling(this.statusPath);
@@ -811,6 +864,7 @@ struct NodeTest {
     // Destruction explicitly clears pickerActive before invalidating it.
     if (this.pickerActive) { this.bgVisible = false; return; }
     if (this.starting) { this.startupPending = true; }
+    if (this.readyTimer !== -1 || this.navigationStarted) { this.resumeReadyNavigation = true; }
     this.pageAlive = false;
     this.generation += 1;
     this.navigationStarted = false;

@@ -10,10 +10,13 @@
 
     "requestPermissions": [
       { "name": "ohos.permission.FILE_ACCESS_PERSIST" },
+      // 卡片小窗是透明窗口：多任务里系统把透明处画成黑色；隐私模式下多任务显示系统遮罩，不显示截图
+      { "name": "ohos.permission.PRIVACY_WINDOW" },
+      { "name": "ohos.permission.SET_WINDOW_TRANSPARENT" },
       {
         "name": "ohos.permission.INTERNET",
         "reason": "$string:permission_internet_reason",
-        "usedScene": { "abilities": ["EntryAbility"], "when": "always" }
+        "usedScene": { "abilities": ["EntryAbility", "VaultWindowAbility"], "when": "always" }
       },
       {
         "name": "ohos.permission.CAMERA",
@@ -41,7 +44,7 @@
       },
       {
         "name": "ohos.permission.KEEP_BACKGROUND_RUNNING",
-        "usedScene": { "abilities": ["EntryAbility"], "when": "always" }
+        "usedScene": { "abilities": ["EntryAbility", "WidgetBgAbility"], "when": "always" }
       },
       {
         "name": "ohos.permission.GET_WIFI_INFO",
@@ -70,6 +73,8 @@
         // 局域网共享（VIP 预备役）：开启时申请 DATA_TRANSFER 长时任务，后台/锁屏继续伺服
         "backgroundModes": ["dataTransfer"],
         "srcEntry": "./ets/entryability/EntryAbility.ets",
+        "orientation": "auto_rotation_restricted",
+        "metadata": [{ "name": "ohos.ability.shortcuts", "resource": "$profile:shortcuts_config" }],
         "description": "WebView Shell",
         "icon": "$media:layered_image",
         "label": "$string:app_name",
@@ -82,6 +87,32 @@
             "actions": ["action.system.home"]
           }
         ]
+      },
+      {
+        "name": "VaultWindowAbility",
+        "srcEntry": "./ets/entryability/VaultWindowAbility.ets",
+        "description": "Additional notes window",
+        "icon": "$media:layered_image",
+        "label": "$string:app_name",
+        "startWindowIcon": "$media:startIcon",
+        "startWindowBackground": "$color:start_window_background",
+        "exported": false,
+        "launchType": "multiton",
+        "supportWindowMode": ["fullscreen", "split", "floating"],
+        "removeMissionAfterTerminate": true
+      },
+      {
+        // 卡片 ↻ 静默刷新：由卡片 call 事件拉到后台运行（不显示窗口），用后台常驻的 Obsidian 更新卡片
+        "name": "WidgetBgAbility",
+        "srcEntry": "./ets/entryability/WidgetBgAbility.ets",
+        "description": "widget background refresh",
+        "icon": "$media:layered_image",
+        "label": "$string:app_name",
+        "startWindowIcon": "$media:startIcon",
+        "startWindowBackground": "$color:start_window_background_transparent",
+        "exported": true,
+        "launchType": "singleton",
+        "removeMissionAfterTerminate": true
       },
       {
         "name": "ShareAbility",

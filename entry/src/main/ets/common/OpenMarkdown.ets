@@ -25,13 +25,25 @@ export interface IncomingFile {
 }
 
 // kind: 'local' 本地库（vault=库目录名）| 'webdav' WebDAV 远程库（挂载 id 由启动流程解析）|
-// 'server' Ignis 服务器上的库（vault=服务器上的库 id）
+// 'server' Ignis 服务器上的库（vault=服务器上的库 id）| 'current' 不切库，在当前打开的库里执行（桌面卡片）
+// act（桌面卡片 1.5.0）：open 打开 file | daily 今日日记 | new 新建笔记 | unique 唯一笔记 | search 搜索 query；
+// pane='tab' 在新标签页打开。缺省 act = open（「用 Vitreus 打开」的老请求）。
 export interface OpenRequest {
   kind: string;
   vault: string;
   file: string;
   at: number;
+  act?: string;
+  query?: string;
+  pane?: string;
+  // 日记 / 新建笔记：用这个 Templater 模板建（库内路径；空 = 照 Obsidian 自己的设置）
+  tpl?: string;
+  webDavFingerprint?: string;
+  // 服务器库 id 只在所属服务器上有效。
+  serverUrl?: string;
 }
+
+const OPEN_ACTS: string[] = ['open', 'daily', 'new', 'unique', 'search', 'command'];
 
 export class OpenMarkdown {
   static readonly ACTION_VIEW: string = 'ohos.want.action.viewData';
@@ -53,12 +65,20 @@ export class OpenMarkdown {
     if (pdf) {
       if (!lower.endsWith('.pdf')) { name = name + '.pdf'; }
     } else if (!lower.endsWith('.md') && !lower.endsWith('.markdown')) { name = name + '.md'; }
-    // 文件名过长时保留扩展名
-    if (name.length > 120) {
-      const dot = name.lastIndexOf('.');
-      name = name.substring(0, 120 - (name.length - dot)) + name.substring(dot);
+    // 文件系统限制的是 UTF-8 字节数。给重名编号和 PDF 的 .*.part 临时文件留空间。
+    const dot = name.lastIndexOf('.');
+    const extension = name.substring(dot);
+    const stem = name.substring(0, dot);
+    let result = '';
+    let byteLength = extension.length;
+    for (const char of stem) {
+      const point = char.codePointAt(0) ?? 0;
+      const charBytes = point <= 0x7f ? 1 : (point <= 0x7ff ? 2 : (point <= 0xffff ? 3 : 4));
+      if (byteLength + charBytes > 240 || result.length + char.length + extension.length > 120) { break; }
+      result += char;
+      byteLength += charBytes;
     }
-    return name;
+    return result + extension;
   }
 
   // 第 n 次尝试用的名字：1 → 原名，2 → 「名字 (2).md」
@@ -265,12 +285,110 @@ export class OpenMarkdown {
     const vault = data['vault'];
     const file = data['file'];
     const at = data['at'];
-    if (kind !== 'local' && kind !== 'webdav' && kind !== 'server') { return undefined; }
+    const act = typeof data['act'] === 'string' && data['act'] !== '' ? data['act'] as string : 'open';
+    const query = typeof data['query'] === 'string' ? data['query'] as string : '';
+    const pane = data['pane'] === 'tab' ? 'tab' : '';
+    const tpl = typeof data['tpl'] === 'string' ? data['tpl'] as string : '';
+    const fingerprint = typeof data['webDavFingerprint'] === 'string' ? data['webDavFingerprint'] as string : '';
+    const serverUrl = typeof data['serverUrl'] === 'string' ? data['serverUrl'] as string : '';
+    if (kind !== 'local' && kind !== 'webdav' && kind !== 'server' && kind !== 'current') { return undefined; }
     if (typeof vault !== 'string' || typeof file !== 'string' || typeof at !== 'number') { return undefined; }
-    if (file === '' || (kind !== 'webdav' && vault === '')) { return undefined; }
+    if (OPEN_ACTS.indexOf(act) < 0) { return undefined; }
+    if (kind === 'webdav' && (vault === '' || !/^[0-9a-f]{64}$/.test(fingerprint))) { return undefined; }
+    if (kind === 'server' && serverUrl.trim() === '') { return undefined; }
+    if ((act === 'open' && file === '') || (kind !== 'webdav' && kind !== 'current' && vault === '')) { return undefined; }
     if (now - at > OPEN_REQUEST_TTL_MS || at - now > OPEN_REQUEST_TTL_MS) { return undefined; }
-    const request: OpenRequest = { kind: kind as string, vault: vault as string, file: file as string, at: at as number };
+    const request: OpenRequest = {
+      kind: kind as string, vault: vault as string, file: file as string, at: at as number,
+      act: act, query: query, pane: pane, tpl: tpl
+    };
+    if (kind === 'webdav') { request.webDavFingerprint = fingerprint; }
+    if (kind === 'server') { request.serverUrl = serverUrl; }
     return request;
+  }
+
+  // 按请求的动作生成投递脚本：open 走 openScript；其余动作同样等布局就绪后交给 Obsidian 内置的
+  // obsidian:// 处理器（daily / new / unique / search 均为 Obsidian 自带，1.12.7–1.15 核对过）。
+  // 依赖的核心插件没开时 Obsidian 会静默不响应，这里先检查并用 Notice 说清楚。
+  static requestScript(request: OpenRequest, vip: boolean = false): string {
+    const act = request.act ?? 'open';
+    if (request.kind === 'webdav' && !vip) { return ''; }
+    if (act === 'open') { return OpenMarkdown.openScript(request.file); }
+    if (act === 'command') { return vip ? OpenMarkdown.commandScript(request.query ?? '') : ''; }
+    const params: Record<string, string> = {};
+    params['action'] = act;
+    if (act === 'search') { params['query'] = request.query ?? ''; }
+    if (request.pane === 'tab') { params['paneType'] = 'tab'; }
+    if (vip && (act === 'daily' || act === 'new' || act === 'unique') && (request.tpl ?? '') !== '') {
+      return OpenMarkdown.templateScript(params, act, request.tpl ?? '');
+    }
+    if (act === 'new') {
+      // Obsidian 的 new URI 缺少文件名时不创建笔记，使用原生「新建笔记」命令。
+      return OpenMarkdown.commandScript(OpenMarkdown.newNoteCommand(request.pane === 'tab'));
+    }
+    let plugin = '';
+    let label = '';
+    if (act === 'daily') { plugin = 'daily-notes'; label = '日记'; }
+    else if (act === 'unique') { plugin = 'zk-prefixer'; label = '唯一笔记创建器'; }
+    else if (act === 'search') { plugin = 'global-search'; label = '搜索'; }
+    return "(function(o,p,l){var n=0;(function go(){n++;" +
+      "var a=window.app;var ready=typeof window.OBS_ACT==='function'&&a&&a.workspace&&a.workspace.layoutReady;" +
+      "if(ready){try{" +
+      "if(p&&!(a.internalPlugins&&a.internalPlugins.getEnabledPluginById(p))){" +
+      "if(typeof window.Notice==='function'){new window.Notice('请先在 设置 → 核心插件 中开启「'+l+'」');}return;}" +
+      "window.OBS_ACT(o);}catch(e){console.log('[vt] widget act fail '+e);}return;}" +
+      "if(n<200){setTimeout(go,300);}else{console.log('[vt] widget act timeout');}})();})(" +
+      JSON.stringify(params) + "," + JSON.stringify(plugin) + "," + JSON.stringify(label) + ");";
+  }
+
+  private static newNoteCommand(newTab: boolean): string {
+    return newTab ? 'file-explorer:new-file' : 'file-explorer:new-file-in-current-tab';
+  }
+
+  // 等布局就绪、命令注册好（插件的命令在插件加载后才有，最多等 20 秒）再执行
+  static commandScript(id: string): string {
+    return "(function(id){var n=0;(function go(){n++;var a=window.app;" +
+      "var ready=a&&a.workspace&&a.workspace.layoutReady&&a.commands;" +
+      "if(ready&&a.commands.findCommand(id)){setTimeout(function(){try{a.commands.executeCommandById(id);}catch(e){console.log('[vt] command fail '+e);}},200);return;}" +
+      "if(n<70){setTimeout(go,300);return;}" +
+      "if(typeof window.Notice==='function'){new window.Notice('找不到命令：'+id+'（对应的插件可能没启用）');}" +
+      "})();})(" + JSON.stringify(id) + ");";
+  }
+
+  // 日记 / 新建笔记套用 Templater 模板（会员）：
+  //   日记：今天的日记（按「日记」核心插件的文件夹和日期格式）还不存在时由 Templater 用模板建好，再打开；已存在直接打开
+  //   新建：在 Obsidian「新笔记存放位置」由 Templater 用模板建一篇（唯一笔记 = 按唯一笔记创建器的时间格式命名），再打开
+  // 找不到模板、没装 Templater：提示一句，照普通方式打开 / 新建，不卡住
+  static templateScript(params: Record<string, string>, act: string, tpl: string): string {
+    return "(function(o,act,tpl,newNoteId){var n=0;(function go(){n++;" +
+      "var a=window.app;var ready=typeof window.OBS_ACT==='function'&&a&&a.workspace&&a.workspace.layoutReady;" +
+      "if(!ready){if(n<200){setTimeout(go,300);}return;}" +
+      "var say=function(m){if(typeof window.Notice==='function'){new window.Notice(m);}};" +
+      "var plain=function(){if(act==='new'){a.commands.executeCommandById(newNoteId);return;}" +
+      "var q={};for(var k in o)q[k]=o[k];window.OBS_ACT(q);};" +
+      "var open=function(path){var q={action:'open',file:path};if(o.paneType)q.paneType=o.paneType;window.OBS_ACT(q);};" +
+      "(async function(){try{" +
+      "var T=a.plugins&&a.plugins.plugins&&a.plugins.plugins['templater-obsidian'];var tf=a.vault.getAbstractFileByPath(tpl);" +
+      "if(!T||!T.templater){say('这个库没有启用 Templater，按普通方式打开');plain();return;}" +
+      "if(!tf){say('找不到模板：'+tpl+'，按普通方式打开');plain();return;}" +
+      "var m=window.moment;" +
+      "if(act==='daily'){var dn=a.internalPlugins&&a.internalPlugins.getPluginById('daily-notes');" +
+      "if(!(dn&&dn.enabled)){say('请先在 设置 → 核心插件 中开启「日记」');return;}" +
+      "var op=(dn.instance&&dn.instance.options)||{};var folder=String(op.folder||'').replace(/^\\/+|\\/+$/g,'');" +
+      "var full=(folder?folder+'/':'')+m().format(op.format||'YYYY-MM-DD');var path=full+'.md';" +
+      "if(a.vault.getAbstractFileByPath(path)){open(path);return;}" +
+      "var sl=full.lastIndexOf('/'),fd=sl>0?full.substring(0,sl):'',nm=full.substring(sl+1);" +
+      "if(fd&&!a.vault.getAbstractFileByPath(fd)){await a.vault.createFolder(fd);}" +
+      "var f=await T.templater.create_new_note_from_template(tf,fd||'/',nm,false);" +
+      "if(f){open(f.path);}else{say('Templater 没能用这个模板建日记，按普通方式打开');plain();}return;}" +
+      "var parent=a.fileManager.getNewFileParent('');var name=undefined;" +
+      "if(act==='unique'){var zk=a.internalPlugins&&a.internalPlugins.getPluginById('zk-prefixer');" +
+      "name=m().format((zk&&zk.instance&&zk.instance.options&&zk.instance.options.format)||'YYYYMMDDHHmm');}" +
+      "var f2=await T.templater.create_new_note_from_template(tf,parent,name,false);" +
+      "if(f2){open(f2.path);}else{say('Templater 没能用这个模板新建，按普通方式新建');plain();}" +
+      "}catch(e){console.log('[vt] template act fail '+e);say('套用模板失败：'+(e&&e.message||e));}})();" +
+      "})();})(" + JSON.stringify(params) + "," + JSON.stringify(act) + "," + JSON.stringify(tpl) + "," +
+      JSON.stringify(OpenMarkdown.newNoteCommand(params['paneType'] === 'tab')) + ");";
   }
 
   // 等 Obsidian 布局就绪后让它打开这篇笔记（与 ObsidianUri 的投递同一机制，不带 vault 参数＝当前库）。

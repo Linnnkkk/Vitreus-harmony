@@ -6,6 +6,9 @@ const path=require('node:path');
 const vm=require('node:vm');
 const {stripTypeScriptTypes}=require('node:module');
 const root=path.join(__dirname,'../entry/src/main/ets/common');
+const settingsSource=fs.readFileSync(path.join(root,'WebDavSettings.ets'),'utf8');
+const requestUrlStart=settingsSource.indexOf('  static requestUrl(');
+const realRequestUrl=vm.runInNewContext(stripTypeScriptTypes('(function '+settingsSource.slice(requestUrlStart+'  static '.length,settingsSource.indexOf('\n  }\n',requestUrlStart)+4)+')'));
 function fixture(missingHtml=false, existingDirectory=false, apacheCreatedHtml=false){
  const files=new Map(), records=new Map(), calls=[]; let member=true,version=1,drop=false;
  const collection='<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>';
@@ -14,7 +17,7 @@ function fixture(missingHtml=false, existingDirectory=false, apacheCreatedHtml=f
   fs:{accessSync:p=>records.has(p),readTextSync:p=>records.get(p),OpenMode:{READ_WRITE:1,CREATE:2,TRUNC:4},openSync:p=>({fd:p}),writeSync:(p,b)=>records.set(p,b),closeSync(){},renameSync:(a,b)=>{records.set(b,records.get(a));records.delete(a);}},
   url:{URL}, util:{TextEncoder,Base64Helper:class{encodeToStringSync(v){return Buffer.from(v).toString('base64');}}},
   VipService:{isVip:()=>member},AppStorage:{get:()=>undefined},
-  WebDavSettings:{normalizeUrl:x=>x.replace(/\/+$/,'')},
+  WebDavSettings:{normalizeUrl:x=>x.replace(/\/+$/,''),requestUrl:realRequestUrl},
   QuickCapture:{formatEntryAt:(text)=>'- '+text},
   WebClip:{pickUrl:text=>text.startsWith('https://')?text:'',skipped:()=>({ok:false}),fetch:async()=>({ok:true,title:'Fixture page',body:'Captured body',metadata:{site:'fixture',author:'',published:'',description:'',canonical:''}})},
   rcp:{Request:class{constructor(target,method,headers){Object.assign(this,{url:target,method,headers});}},createSession:()=>({close(){},fetch:async req=>{

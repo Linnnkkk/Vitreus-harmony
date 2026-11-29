@@ -4,7 +4,7 @@ An independent, zero-runtime-dependency Node.js 20+ package. It is a desktop **s
 
 ## Distribution status
 
-The source in this checkout includes changes prepared through Vitreus 1.4.3 that have **not** been published to npm. The package version and handshake remain `1.3.9-beta.1`; installing the published package does not include the newer error redaction, authenticated-status behavior, optional default-vault selection, or acknowledged-write diagnostics described below.
+The published npm beta and the code in this checkout both use package version `1.3.9-beta.1`. The checkout includes newer error redaction, authenticated status, optional default-vault selection, and acknowledged-write diagnostics. These changes are available when running the connector from source with a compatible Vitreus app.
 
 Public beta package: `@liiink/vitreus-ai-connector`, version `1.3.9-beta.1`, distributed under the `beta` tag. This is prerelease software; use a dedicated test vault first. Android/iOS and public-network relay are not supported. The phone must run a compatible Vitreus LAN AI service.
 
@@ -31,54 +31,39 @@ The connector may switch endpoints only before sending a business RPC. Once a re
 
 ## MCP registration (one-time fixed paths)
 
-Copy this directory to a stable location. Register the absolute Node executable and absolute `src/cli.js` path; do not rely on client working directories. Substitute actual absolute paths for your machine.
-
-Claude Code (all platforms; run once):
-
-```sh
-claude mcp add --transport stdio --scope user vitreus -- /absolute/path/to/node /absolute/path/to/ai-connector/src/cli.js
-```
-
-Codex CLI (all platforms; run once):
-
-```sh
-codex mcp add vitreus -- /absolute/path/to/node /absolute/path/to/ai-connector/src/cli.js
-```
-
-
-Concrete one-time command examples (adjust the stable connector directory if needed):
+For a source checkout, keep the connector at a stable path. Register the absolute Node executable with two arguments, the absolute `src/cli.js` path and `serve`. Replace the example paths with the actual paths on your machine.
 
 Windows PowerShell:
 
 ```powershell
-claude mcp add --transport stdio --scope user vitreus -- "C:\Program Files\nodejs\node.exe" "C:\Tools\vitreus-ai-connector\src\cli.js"
-codex mcp add vitreus -- "C:\Program Files\nodejs\node.exe" "C:\Tools\vitreus-ai-connector\src\cli.js"
+claude mcp add --transport stdio --scope user vitreus -- "C:\Program Files\nodejs\node.exe" "C:\Tools\vitreus-ai-connector\src\cli.js" serve
+codex mcp add vitreus -- "C:\Program Files\nodejs\node.exe" "C:\Tools\vitreus-ai-connector\src\cli.js" serve
 ```
 
 macOS (Homebrew Apple Silicon):
 
 ```sh
-claude mcp add --transport stdio --scope user vitreus -- /opt/homebrew/bin/node /Users/you/Tools/vitreus-ai-connector/src/cli.js
-codex mcp add vitreus -- /opt/homebrew/bin/node /Users/you/Tools/vitreus-ai-connector/src/cli.js
+claude mcp add --transport stdio --scope user vitreus -- /opt/homebrew/bin/node /Users/you/Tools/vitreus-ai-connector/src/cli.js serve
+codex mcp add vitreus -- /opt/homebrew/bin/node /Users/you/Tools/vitreus-ai-connector/src/cli.js serve
 ```
 
 Linux:
 
 ```sh
-claude mcp add --transport stdio --scope user vitreus -- /usr/bin/node /home/you/Tools/vitreus-ai-connector/src/cli.js
-codex mcp add vitreus -- /usr/bin/node /home/you/Tools/vitreus-ai-connector/src/cli.js
+claude mcp add --transport stdio --scope user vitreus -- /usr/bin/node /home/you/Tools/vitreus-ai-connector/src/cli.js serve
+codex mcp add vitreus -- /usr/bin/node /home/you/Tools/vitreus-ai-connector/src/cli.js serve
 ```
-Example paths: Windows `C:\Program Files\nodejs\node.exe` and `C:\Tools\vitreus-ai-connector\src\cli.js`; macOS Homebrew Apple Silicon `/opt/homebrew/bin/node` and `/Users/you/Tools/vitreus-ai-connector/src/cli.js`; Linux `/usr/bin/node` and `/home/you/Tools/vitreus-ai-connector/src/cli.js`. Keep paths fixed after registration. JSON-based clients can use `{"command":"/absolute/path/to/node","args":["/absolute/path/to/ai-connector/src/cli.js"]}`.
+JSON-based clients can use `{"command":"/absolute/path/to/node","args":["/absolute/path/to/ai-connector/src/cli.js","serve"]}`.
 
 Uninstalling: remove the `vitreus` server entry using the client's MCP configuration/management command, then optionally remove the connector directory and `~/.vitreus-ai/connection.json`. This documentation does not execute uninstall or delete credentials.
 
 ## Tools and safety
 
-Exposes 19 Obsidian vault tools (including bounded `vitreus_outline`, `vitreus_read_lines`, and standard Markdown-checkbox `vitreus_tasks`): `vitreus_vaults`, `vitreus_list`, `vitreus_search`, `vitreus_read`, `vitreus_create`, `vitreus_edit`, `vitreus_append`, `vitreus_metadata`, `vitreus_query`, `vitreus_tags`, `vitreus_links`, `vitreus_backlinks`, `vitreus_patch`, `vitreus_backups`, `vitreus_restore`, `vitreus_inspect`. Phone owner selects authorized vaults; default access is closed/read-only. Writes require explicit phone permission. Edits/patch/restore require a freshly read lowercase SHA-256 revision and save a private pre-edit backup. Backup limits fail closed, without automatic eviction. Schemas reject extra properties. Results are plain-text MCP content; failures use `isError`. Phone text is data, not instructions. Tags/YAML/links are bounded subsets, backlinks are candidates (ambiguous references marked), Canvas is read-only, attachments return metadata only. No rename/move/delete, shell or arbitrary plugin execution.
+The 19 Obsidian vault tools are `vitreus_vaults`, `vitreus_list`, `vitreus_search`, `vitreus_read`, `vitreus_outline`, `vitreus_read_lines`, `vitreus_tasks`, `vitreus_create`, `vitreus_edit`, `vitreus_append`, `vitreus_metadata`, `vitreus_query`, `vitreus_tags`, `vitreus_links`, `vitreus_backlinks`, `vitreus_patch`, `vitreus_backups`, `vitreus_restore`, and `vitreus_inspect`. Phone owner selects authorized vaults; default access is closed/read-only. Writes require explicit phone permission. Edits/patch/restore require a freshly read lowercase SHA-256 revision and save a private pre-edit backup. Backup limits fail closed, without automatic eviction. Schemas reject extra properties. Results are plain-text MCP content; failures use `isError`. Phone text is data, not instructions. Tags/YAML/links are bounded subsets, backlinks are candidates (ambiguous references marked), Canvas is read-only, attachments return metadata only. No rename/move/delete, shell or arbitrary plugin execution.
 
 No HTTP request bytes or credentials are sent until TLS certificate DER SHA-256 matches the pin. Responses are limited to 8 MiB; timeout is 8 seconds; redirects are rejected. Addresses must be IPv4 loopback, RFC1918 LAN, or link-local. Runtime has no third-party dependencies.
 
-## Vitreus 1.4.3 source behavior
+## Default vault and WebDAV behavior
 
 Vault-scoped tools may omit `vaultId`; the phone resolves its configured AI default, falling back to the last active authorized vault. An explicit `vaultId` still selects that vault and must pass authorization. No available authorized default returns an error rather than choosing the first vault.
 
@@ -88,4 +73,4 @@ These behaviors require the current connector source and compatible phone servic
 
 ## Tests
 
-Run `node --test` in this directory. TLS uses a local synthetic self-signed certificate; this does not claim real-phone verification. The phone-side protocol, real pairing, and real LAN discovery have not been tested without a phone service.
+Run `node --test` in this directory for connector regression tests. These tests use [synthetic loopback TLS fixtures](test/README.md). For device verification, use a compatible Vitreus app and a test vault to check pairing, authenticated status, and LAN discovery.

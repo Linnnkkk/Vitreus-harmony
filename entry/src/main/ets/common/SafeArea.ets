@@ -7,7 +7,7 @@ import { common } from '@kit.AbilityKit';
 const PAD_MIN_WIDTH_VP = 600;
 export async function getStatusbarHeightVp(ctx: common.UIAbilityContext): Promise<number> {
   try {
-    const win = await window.getLastWindow(ctx);
+    const win = await ctx.windowStage.getMainWindow();
     const area = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
     const screen = display.getDefaultDisplaySync();
     const density = screen.densityPixels;

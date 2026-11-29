@@ -25,7 +25,7 @@ function fixture(assetOverrides = {}) {
   const asset = { Tag: { ALIAS: 'alias', SECRET: 'secret', RETURN_TYPE: 'return', ACCESSIBILITY: 'access', SYNC_TYPE: 'sync' },
     ReturnType: { ALL: 1 }, Accessibility: { DEVICE_FIRST_UNLOCKED: 1 }, SyncType: { THIS_DEVICE: 1 },
     query: async () => [], remove: async () => {}, update: async () => {}, add: async () => {}, ...assetOverrides };
-  const sandbox = { fs: io, asset, util: { TextEncoder, TextDecoder: class { decodeToString(v) { return new TextDecoder().decode(v); } } },
+  const sandbox = { fs: io, asset, url: { URL }, util: { TextEncoder, TextDecoder: class { decodeToString(v) { return new TextDecoder().decode(v); } } },
     hilog: { warn() {}, error() {} }, AppStorage: { get: k => storage.get(k), setOrCreate: (k,v) => storage.set(k,v) } };
   vm.createContext(sandbox);
   for (const name of ['RemoteCredentialStore','RemoteServerSettings','StartupPreferences','CaptureModeSettings']) {
@@ -49,6 +49,31 @@ test('unselected capture follows main mode; explicit choice survives restart and
 test('capture persistence failure reports failure without changing selection', () => {
   const f=fixture(); f.CaptureModeSettings.save(f.ctx,false); f.fail();
   assert.equal(f.CaptureModeSettings.save(f.ctx,true),false); assert.equal(f.CaptureModeSettings.isRemote(f.ctx),false);
+});
+test('remote settings reject invalid addresses before writing configuration or credentials', async () => {
+  const f = fixture();
+  const settings = f.RemoteServerSettings;
+  const valid = 'https://[2001:db8::1]:8443/ignis';
+  assert.equal(settings.save(f.ctx, ' ' + valid + '/ '), true);
+  assert.equal(settings.load(f.ctx).server, valid);
+  const raw = source('pages/IgnisSettingsPage');
+  const start = raw.indexOf('  private async saveRemote(');
+  const method = raw.slice(start, raw.indexOf('  private refreshRemoteLabel(', start));
+  let credentialWrites = 0;
+  const sandbox = { RemoteServerSettings: settings, RemoteCredentialStore: { save: async () => { credentialWrites++; } } };
+  vm.createContext(sandbox);
+  vm.runInContext('class Page {' + js(method) + '} globalThis.page = new Page()', sandbox);
+  for (const address of [
+    'http://example.test:0', 'https://example.test:65536', 'https://[:::]', 'https:///example.test',
+    'https://name:secret@example.test', 'https://example.test/?', 'https://example.test/#fragment'
+  ]) {
+    assert.equal(settings.save(f.ctx, address), false, address);
+    sandbox.page.remoteServer = address;
+    await sandbox.page.saveRemote();
+    assert.match(sandbox.page.error, /有效的 HTTP/);
+  }
+  assert.equal(credentialWrites, 0);
+  assert.equal(settings.load(f.ctx).server, valid);
 });
 test('clear removes related credentials and persists tombstone; pending/draft/notes untouched',async()=>{
   let removes=0; const f=fixture({remove:async()=>{removes++;}});
@@ -116,6 +141,50 @@ test('real settings load method does not overwrite user edits or hidden/collapse
     release({user:'old',pwd:'old'});await pending;assert.notEqual(p.remoteUser,'old');assert.notEqual(p.remotePwd,'old');
   }
 });
+test('credential settings distinguish a locked asset store from an absent account and recover on retry',async()=>{
+  const server='https://example.test';
+  let queryError=24000003;
+  const {RemoteCredentialStore}=fixture({query:async()=>{
+    if(queryError) throw {code:queryError};
+    return rows();
+  }});
+  const page=pageFixture((address,strict)=>RemoteCredentialStore.load(address,strict));
+  await page.loadRemoteCredential();
+  assert.equal(page.credentialLoadFailed,true);
+  assert.equal(page.credentialLoading,false);
+  assert.equal(page.remoteUser,'');
+  queryError=24000002;
+  await page.loadRemoteCredential();
+  assert.equal(page.credentialLoadFailed,false);
+  queryError=0;
+  await page.loadRemoteCredential();
+  assert.equal(page.credentialLoadFailed,false);
+  assert.equal(page.remoteUser,(await RemoteCredentialStore.load(server)).user);
+  assert.notEqual(page.remoteUser,'');
+  assert.match(source('pages/IgnisSettingsPage'),/if \(this.remoteSaving \|\| this.credentialLoading \|\| this.credentialLoadFailed\) \{ return; \}/);
+});
+
+test('manual credential entry recovers from a read failure and ignores late rejections', async () => {
+  for (const editFirst of [false, true]) {
+    let rejectRead;
+    const page = pageFixture(() => new Promise((_, reject) => { rejectRead = reject; }));
+    const pending = page.loadRemoteCredential();
+    const edit = () => { page.remoteUser = 'manual'; page.remoteEdited(); };
+    if (editFirst) { edit(); }
+    rejectRead(new Error('lock'));
+    await pending;
+    if (!editFirst) {
+      assert.equal(page.credentialLoadFailed, true);
+      assert.match(page.error, /手动填写/);
+      edit();
+    }
+    assert.equal(page.remoteUser, 'manual');
+    assert.equal(page.credentialLoadFailed, false);
+    assert.equal(page.credentialLoading, false);
+    assert.equal(page.error, '');
+  }
+});
+
 test('real settings load still restores untouched inputs',async()=>{
   const p=pageFixture(async()=>({user:'saved',pwd:'secret'}));await p.loadRemoteCredential();
   assert.equal(p.remoteUser,'saved');assert.equal(p.remotePwd,'secret');assert.equal(p.credentialLoading,false);

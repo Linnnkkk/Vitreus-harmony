@@ -20,9 +20,13 @@ export class CapturePathSettings {
   }
 
   static load(context: common.UIAbilityContext): CapturePathTemplates {
+    return CapturePathSettings.loadFromDir(context.filesDir);
+  }
+
+  static loadFromDir(filesDir: string): CapturePathTemplates {
     const empty = CapturePathTemplate.emptyTemplates();
     try {
-      const path = CapturePathSettings.filePath(context);
+      const path = filesDir + '/capture-path-templates.json';
       if (!fs.accessSync(path)) {
         return empty;
       }
@@ -45,7 +49,11 @@ export class CapturePathSettings {
         version: VERSION,
         quickNotePath: quickCheck.empty || quickCheck.valid ? quick : '',
         quickNoteHeading: headingCheck.empty || headingCheck.valid ? heading : '',
-        clipPath: clipCheck.empty || clipCheck.valid ? clip : ''
+        clipPath: clipCheck.empty || clipCheck.valid ? clip : '',
+        clipRecordPath: typeof rec['clipRecordPath'] === 'string'
+          ? CapturePathSettings.validPath(rec['clipRecordPath'] as string) : CapturePathSettings.validPath(quick),
+        clipRecordHeading: typeof rec['clipRecordHeading'] === 'string'
+          ? CapturePathSettings.validHeading(rec['clipRecordHeading'] as string) : CapturePathSettings.validHeading(heading)
       };
     } catch (e) {
       hilog.warn(DOMAIN, TAG, 'load failed, use empty configuration');
@@ -53,11 +61,25 @@ export class CapturePathSettings {
     }
   }
 
+  private static validPath(raw: string): string {
+    return CapturePathTemplate.validateTemplate(raw).valid ? raw.trim() : '';
+  }
+
+  private static validHeading(raw: string): string {
+    return CapturePathTemplate.validateHeading(raw).valid ? raw.trim() : '';
+  }
+
   static save(context: common.UIAbilityContext, templates: CapturePathTemplates): boolean {
     const quickCheck = CapturePathTemplate.validateTemplate(templates.quickNotePath);
     const headingCheck = CapturePathTemplate.validateHeading(templates.quickNoteHeading);
     const clipCheck = CapturePathTemplate.validateTemplate(templates.clipPath);
-    if ((!quickCheck.empty && !quickCheck.valid) ||
+    const previous = CapturePathSettings.load(context);
+    const recordPath = (templates.clipRecordPath ?? previous.clipRecordPath ?? '').trim();
+    const recordHeading = (templates.clipRecordHeading ?? previous.clipRecordHeading ?? '').trim();
+    const recordCheck = CapturePathTemplate.validateTemplate(recordPath);
+    const recordHeadingCheck = CapturePathTemplate.validateHeading(recordHeading);
+    if ((!recordCheck.empty && !recordCheck.valid) || (!recordHeadingCheck.empty && !recordHeadingCheck.valid) ||
+      (!quickCheck.empty && !quickCheck.valid) ||
       (!headingCheck.empty && !headingCheck.valid) ||
       (!clipCheck.empty && !clipCheck.valid)) {
       return false;
@@ -67,7 +89,8 @@ export class CapturePathSettings {
     const clip = clipCheck.empty ? '' : templates.clipPath.trim();
     const body = '{"version":' + VERSION + ',"quickNotePath":' + JSON.stringify(quick) +
       ',"quickNoteHeading":' + JSON.stringify(heading) +
-      ',"clipPath":' + JSON.stringify(clip) + '}';
+      ',"clipPath":' + JSON.stringify(clip) + ',"clipRecordPath":' + JSON.stringify(recordPath) +
+      ',"clipRecordHeading":' + JSON.stringify(recordHeading) + '}';
     const path = CapturePathSettings.filePath(context);
     const tmp = path + '.tmp';
     try {
@@ -88,7 +111,8 @@ export class CapturePathSettings {
       }
       const stored = CapturePathSettings.load(context);
       return stored.version === VERSION && stored.quickNotePath === quick &&
-        stored.quickNoteHeading === heading && stored.clipPath === clip;
+        stored.quickNoteHeading === heading && stored.clipPath === clip &&
+        stored.clipRecordPath === recordPath && stored.clipRecordHeading === recordHeading;
     } catch (e) {
       try {
         if (fs.accessSync(tmp)) {

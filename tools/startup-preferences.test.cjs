@@ -88,6 +88,33 @@ test('real Splash dispatcher honors on/off and preserves existing service bootst
     assert.equal(f.storage.get('aiRunning'), undefined); assert.equal(f.storage.get('srvRunning'), undefined);
   }
 });
+test('cold card actions enter the library even when normal startup is set to Home', () => {
+  const raw = source('pages/Splash');
+  const method = raw.slice(raw.indexOf('  private scheduleDispatch()'), raw.indexOf('  aboutToDisappear()'));
+  for (const lastMode of ['local', 'remote', 'ai', 'srv']) {
+    const f = fixture();
+    f.StartupPreferences.enterMode(f.ctx, lastMode);
+    f.StartupPreferences.enterHome(f.ctx);
+    f.StartupPreferences.setRemember(f.ctx, false);
+    f.storage.set('serverUrl', 'https://example.test');
+    let route;
+    f.sandbox.router = { replaceUrl: value => { route = value.url; } };
+    f.sandbox.setTimeout = run => { run(); return 1; };
+    vm.runInContext('class Page {' + js(method) + '};globalThis.page=new Page()', f.sandbox);
+    f.sandbox.page.getUIContext = () => ({ getHostContext: () => f.ctx });
+    for (const act of ['daily', 'new', 'search']) {
+      f.sandbox.OpenMarkdown.parseRequest = () => ({ kind: 'current', act });
+      f.sandbox.page.scheduleDispatch();
+      assert.equal(route, lastMode === 'remote' ? 'pages/Index' : 'pages/NodeTest');
+    }
+    f.sandbox.OpenMarkdown.parseRequest = () => ({ kind: 'local', act: 'command' });
+    f.sandbox.page.scheduleDispatch();
+    assert.equal(route, 'pages/NodeTest');
+    assert.equal(f.StartupPreferences.load(f.ctx).home, true);
+    assert.equal(f.StartupPreferences.load(f.ctx).remember, false);
+  }
+});
+
 test('capture selection and main mode are independent including share cold start', () => {
   const f = fixture(); f.StartupPreferences.enterMode(f.ctx, 'remote');
   const cold = fixture(new Map(f.files)); cold.storage.set('appMode', 'local');
@@ -124,6 +151,61 @@ test('failed home save preserves prior entry and capture target', () => {
   assert.notEqual(f.StartupPreferences.load(f.ctx).home, true);
   assert.equal(f.CaptureModeSettings.isRemote(f.ctx), true);
 });
+test('mini-window handoff waits for a successful write before opening the main window', async () => {
+  const { stripTypeScriptTypes } = require('node:module');
+  const raw = source('pages/WidgetView');
+  const method = raw.slice(raw.indexOf('  private openingInApp:'), raw.indexOf('  private showPlaceholder'));
+  const actions = [];
+  const context = {
+    abilityInfo: { bundleName: 'test' }, startAbility: async () => actions.push('open'),
+    moveAbilityToBackground: async () => actions.push('hide')
+  };
+  const page = vm.runInNewContext(stripTypeScriptTypes('new (class {' + method + '})()'), {
+    WidgetStore: { requestFor: () => ({ file: 'note.md' }) }, VipService: { isVip: () => true },
+    OpenMarkdown: { PARAM: 'request', encodeRequest: JSON.stringify }, hapticLight() {}
+  });
+  let entitled = true;
+  Object.assign(page, { config: {}, ready: true, startSeq: 1, ctx: () => context, requireVip: () => entitled,
+    ownsRequest: () => true, requireCardAccess: () => entitled,
+    getUIContext: () => ({ getPromptAction: () => ({ showToast: () => actions.push('toast') }) }) });
+  page.flushSave = async () => { actions.push('flush'); return false; };
+  await page.openInApp();
+  assert.deepEqual(actions.splice(0), ['flush', 'toast']);
+  page.flushSave = async () => { actions.push('flush'); return true; };
+  await page.openInApp();
+  assert.deepEqual(actions.splice(0), ['flush', 'open', 'hide']);
+  page.flushSave = async () => { actions.push('flush'); entitled = false; return true; };
+  await page.openInApp();
+  assert.deepEqual(actions, ['flush']);
+});
+
+test('mini-window startup recovery stops after the reader follows a link', async () => {
+  const { stripTypeScriptTypes } = require('node:module');
+  const raw = source('pages/WidgetView');
+  const method = raw.slice(raw.indexOf('  private openScript('), raw.indexOf('  // 这张卡片以及'));
+  const page = vm.runInNewContext(stripTypeScriptTypes('new (class {' + method + '})()'), { MINI_CSS: '' });
+  const scheduled = [];
+  const listeners = {};
+  const leaf = { openFile: async file => { leaf.view = { file }; } };
+  const window = { addEventListener() {} };
+  const sandbox = { window, app: {
+    vault: { getAbstractFileByPath: path => ({ path }), on() {} },
+    workspace: { activeLeaf: leaf, getLeaf: () => leaf, iterateAllLeaves() {}, setActiveLeaf() {}, revealLeaf() {} },
+    plugins: { enabledPlugins: new Set(), manifests: {}, plugins: {} }
+  }, document: {
+    createElement: () => ({}), head: { appendChild() {} }, body: { classList: { add() {} } },
+    addEventListener: (name, callback) => { (listeners[name] ??= []).push(callback); }
+  }, setTimeout: callback => scheduled.push(callback) };
+  await vm.runInNewContext(page.openScript('origin.md', [], false), sandbox);
+  assert.equal(leaf.view.file.path, 'origin.md');
+  listeners.pointerdown.forEach(listener => listener({ isTrusted: true }));
+  leaf.view = { file: { path: 'linked.md' } };
+  scheduled.splice(0).forEach(callback => callback());
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(leaf.view.file.path, 'linked.md');
+  assert.equal(scheduled.length, 0);
+});
+
 test('mode selection and connect persist before navigation; save-only does not change main mode', () => {
   const select = source('pages/ModeSelect');
   assert.ok(select.indexOf('StartupPreferences.enterMode(context, mode)') < select.indexOf('this.selectedCard = card;'));

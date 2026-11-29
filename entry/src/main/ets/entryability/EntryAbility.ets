@@ -1,23 +1,82 @@
-import { AbilityConstant, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
+import shortcutManager from '@ohos.bundle.shortcutManager';
+import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { window } from '@kit.ArkUI';
 import { webview } from '@kit.ArkWeb';
+import { fileIo } from '@kit.CoreFileKit';
+import { isDesktopWindowDevice } from '../components/DesktopWindowBar';
+import { acquireDesktopLock, desktopWindowLeasePath } from '../common/DesktopInstanceLock';
 import { VipService } from '../common/VipService';
 import { CapturePathSettings } from '../common/CapturePathSettings';
 import { RemoteServerSettings } from '../common/RemoteServerSettings';
 import { AiLanApi } from '../common/AiLanApi';
 import { BackgroundLease } from '../common/BackgroundLease';
 import { StartupPreferences } from '../common/StartupPreferences';
-import { OpenMarkdown } from '../common/OpenMarkdown';
+import { OpenMarkdown, OpenRequest } from '../common/OpenMarkdown';
+import { WidgetStore, WidgetConfig } from '../common/WidgetStore';
+import { WebDavSettings } from '../common/WebDavSettings';
+import { WebDavRuntime } from '../common/WebDavRuntime';
 
 const DOMAIN = 0x0000;
+// A PC system instance has its own AppStorage and Node runtime, but shares the app files.
+// Retain the lock for the process lifetime, including when the owner is running in the background.
+let desktopPrimaryLock: fileIo.File | undefined;
 
 export default class EntryAbility extends UIAbility {
   private vipCheckQueue: Promise<void> = Promise.resolve();
   private windowStage: window.WindowStage | null = null;
+  private desktopCompanion: boolean = false;
+
+  private desktopWindowLease: fileIo.File | undefined;
+
+  private isDesktopCompanion(): boolean {
+    if (!isDesktopWindowDevice() || desktopPrimaryLock !== undefined) { return false; }
+    try {
+      desktopPrimaryLock = acquireDesktopLock(this.context.filesDir + '/desktop-primary.lock', true);
+      return desktopPrimaryLock === undefined;
+    } catch (error) {
+      hilog.error(DOMAIN, 'Vitreus', 'Desktop instance lock unavailable: %{public}s', JSON.stringify(error));
+      // Without ownership this process cannot safely initialize the shared runtime.
+      return true;
+    }
+  }
+
+  private protectDesktopService(mainWindow: window.Window): void {
+    if (!isDesktopWindowDevice()) { return; }
+    const path = desktopWindowLeasePath(this.context.filesDir);
+    try {
+      if (this.desktopCompanion) {
+        this.desktopWindowLease = acquireDesktopLock(path, false);
+        return;
+      }
+      mainWindow.on('windowWillClose', async (): Promise<boolean> => {
+        try {
+          const processes = await this.context.getApplicationContext().getRunningProcessInformation();
+          if (processes.filter(process => process.processName === this.context.abilityInfo.bundleName).length < 2) {
+            const probe = acquireDesktopLock(path, true);
+            if (probe !== undefined) {
+              fileIo.closeSync(probe);
+              return false;
+            }
+          }
+        } catch (error) {
+          hilog.warn(DOMAIN, 'Vitreus', 'Unable to check desktop window lock: %{public}s', String(error));
+        }
+        // Keep Ignis available when another window is using it or ownership is uncertain.
+        try {
+          await mainWindow.minimize();
+          return true;
+        } catch (error) {
+          hilog.warn(DOMAIN, 'Vitreus', 'Could not minimize desktop window: %{public}s', String(error));
+          return false;
+        }
+      });
+    } catch (error) {
+      hilog.warn(DOMAIN, 'Vitreus', 'Could not track desktop windows: %{public}s', JSON.stringify(error));
+    }
+  }
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
-    AppStorage.setOrCreate('aiRunning', false);
     // 预热 ArkWeb 内核（官方要求在 onCreate 调，早于任何 Web 组件创建）：
     // 否则进本地/远程网页页时要现场拉起渲染进程，白屏时间平白多出一截
     try {
@@ -25,6 +84,12 @@ export default class EntryAbility extends UIAbility {
     } catch (e) {
       hilog.warn(DOMAIN, 'Vitreus', 'initializeWebEngine failed');
     }
+    shortcutManager.setShortcutVisibleForSelf('newVaultWindow', !isDesktopWindowDevice()).catch((error: Error) => {
+      hilog.warn(DOMAIN, 'Vitreus', 'Could not update the launcher shortcut: %{public}s', String(error));
+    });
+    this.desktopCompanion = this.isDesktopCompanion();
+    if (this.desktopCompanion) { return; }
+    AppStorage.setOrCreate('aiRunning', false);
     // VIP 权益键持久化注册（进程最早点）：漏注册时 AppStorage 只在内存，杀进程权益即丢
     // （2026-08-30 恶性 bug：悬浮球开通会员→杀 App 重进→已购掉，根因即这三个键从未 persistProp）
     PersistentStorage.persistProp('vipPermanent', false);
@@ -63,21 +128,102 @@ export default class EntryAbility extends UIAbility {
 
   // 「用 Vitreus 打开」：ShareAbility 复制好文件后带着 {库, 文件} 来拉起主界面。
   // 请求存进 AppStorage，由启动流程（Splash→NodeTest→LocalWeb/Index）消费；格式不对或过期的当作没有。
-  private acceptOpenRequest(want: Want): boolean {
+  private acceptOpenRequest(want: Want): OpenRequest | undefined {
+    // 1.5.0 测试版的卡片曾把小窗请求发到这里：转给 ShareAbility（小窗所在），不当作打开请求
+    if (want.parameters?.['mode'] === 'widgetView') {
+      const params: Record<string, Object> = {};
+      params['mode'] = 'widgetView';
+      params['widgetForm'] = String(want.parameters?.['widgetForm'] ?? '');
+      this.context.startAbility({ bundleName: this.context.abilityInfo.bundleName, abilityName: 'ShareAbility', parameters: params })
+        .catch((e: Error) => { hilog.error(DOMAIN, 'testTag', 'forward widgetView failed: %{public}s', JSON.stringify(e)); });
+      return undefined;
+    }
     const raw = want.parameters?.[OpenMarkdown.PARAM];
-    const request = OpenMarkdown.parseRequest(typeof raw === 'string' ? raw : undefined);
-    if (request === undefined) { return false; }
+    // 文件打开的 Want 只承载打开笔记；卡片的执行动作由本机卡片配置生成。
+    const incoming = OpenMarkdown.parseRequest(typeof raw === 'string' ? raw : undefined);
+    const request = typeof raw === 'string' ? (incoming?.act === 'open' ? incoming : undefined) : this.widgetRequest(want);
+    if (request === undefined || (request.kind === 'webdav' && !VipService.isVip())) { return undefined; }
+    if (request.kind === 'webdav' && !WebDavSettings.matches(this.context.filesDir, request.vault,
+      request.webDavFingerprint ?? '')) { return undefined; }
     AppStorage.setOrCreate('openRequest', OpenMarkdown.encodeRequest(request));
-    return true;
+    return request;
   }
 
-  // App 已在运行时再次被拉起：重走启动分发，统一切到目标库并打开文件（无论当前停在哪一页）。
-  onNewWant(want: Want, launchParam: AbilityConstant.LaunchParam): void {
-    if (this.acceptOpenRequest(want) && this.windowStage !== null) {
-      this.windowStage.loadContent('pages/Splash', (err) => {
-        if (err.code) { hilog.error(DOMAIN, 'testTag', 'reload for open request failed: %{public}s', JSON.stringify(err)); }
-      });
+  // 桌面卡片点击（postCardAction router）：只带 formId 与种类，按卡片当前配置生成请求。
+  // 配置丢失时按种类兜底（跟随当前库）；查看笔记没选笔记时不会走到这里（卡片直接去配置页）。
+  private widgetRequest(want: Want): OpenRequest | undefined {
+    const formId = want.parameters?.['widgetForm'];
+    const kind = want.parameters?.['widgetKind'];
+    if (typeof kind !== 'string' || kind === '') { return undefined; }
+    let config = typeof formId === 'string' ? WidgetStore.get(this.context.filesDir, formId) : undefined;
+    if (config === undefined) {
+      config = new WidgetConfig();
+      config.kind = kind;
     }
+    if (!WidgetStore.connectionMatches(this.context.filesDir, config)) {
+      if (typeof formId === 'string' && formId !== '') {
+        const params: Record<string, Object> = {};
+        params['mode'] = 'widgetConfig';
+        params['widgetForm'] = formId;
+        this.context.startAbility({ bundleName: this.context.abilityInfo.bundleName, abilityName: 'ShareAbility', parameters: params })
+          .catch(() => {});
+      }
+      return undefined;
+    }
+    return WidgetStore.requestFor(config, Date.now(), WidgetStore.vipActive(this.context.filesDir));
+  }
+
+  onNewWant(want: Want, launchParam: AbilityConstant.LaunchParam): void {
+    if (this.desktopCompanion) { return; }
+    const request = this.acceptOpenRequest(want);
+    if (request === undefined || this.windowStage === null) { return; }
+    const router = this.windowStage.getMainWindowSync().getUIContext().getRouter();
+    const page = router.getState()?.name;
+    // Imported files must go through vault selection, even if the cached vault still matches.
+    const localImport = (request.kind === 'local' || request.kind === 'webdav') &&
+      typeof want.parameters?.[OpenMarkdown.PARAM] === 'string';
+    if (page !== 'NodeTest' && !localImport && AppStorage.get<boolean>('obsidianPageAlive') === true && this.inOpenVault(request)) {
+      AppStorage.setOrCreate('openRequestTick', (AppStorage.get<number>('openRequestTick') ?? 0) + 1);
+      return;
+    }
+    const hasServer = (AppStorage.get<string>('serverUrl') ?? '') !== '';
+    if (request.kind === 'server' && !hasServer) {
+      AppStorage.setOrCreate('openRequest', '');
+      return;
+    }
+    if (page === undefined || page === 'Splash' || page === '' ||
+      AppStorage.get<boolean>('privacyAccepted') !== true || AppStorage.get<boolean>('disclaimerAccepted') !== true) {
+      return;
+    }
+    if (page === 'NodeTest' && (!localImport || AppStorage.get<boolean>('nodeForcedImportPage') !== true ||
+      AppStorage.get<boolean>('nodeComponentPickerActive') === true)) { return; }
+    const mode = StartupPreferences.cardOpenMode(this.context, request.kind, hasServer);
+    AppStorage.setOrCreate('bootMode', mode);
+    const target = mode === 'remote' && AppStorage.get<boolean>('srvModeEnabled') !== true &&
+      AppStorage.get<boolean>('aiModeEnabled') !== true ? 'Index' : 'NodeTest';
+    if (page === target) {
+      // 已在服务器网页页，切到另一个服务器库需要创建新页面实例。
+      router.replaceUrl({ url: 'pages/' + target }).catch((err: Error) => {
+        hilog.warn(DOMAIN, 'Vitreus', 'open request route failed: %{public}s', err.message);
+      });
+      return;
+    }
+    router.pushUrl({ url: 'pages/' + target }).catch((err: Error) => {
+      hilog.warn(DOMAIN, 'Vitreus', 'open request route failed: %{public}s', err.message);
+    });
+  }
+
+  // 请求的目标就是 Obsidian 页面当前打开的库（或不指定库）：不必重走启动流程
+  private inOpenVault(request: OpenRequest): boolean {
+    if (request.kind === 'current') { return true; }
+    const open = AppStorage.get<string>('obsidianVault') ?? '';
+    if (open === '') { return false; }
+    if (request.kind === 'local') { return request.vault === open; }
+    if (request.kind === 'webdav') {
+      return request.vault === open && WebDavSettings.runtimeMatches(this.context.filesDir, open,
+        request.webDavFingerprint ?? '');
+    }
+    return false;
   }
 
   onDestroy(): void {
@@ -91,6 +237,7 @@ export default class EntryAbility extends UIAbility {
 
     const mainWindow = windowStage.getMainWindowSync();
     mainWindow.setSpecificSystemBarEnabled('navigationIndicator', false);
+    this.protectDesktopService(mainWindow);
 
     // 窗口背景钉深蓝（App 全深色设计语言）：转场淡出露底时露出深蓝与页面渐变连续，
     // 而非系统默认白底——2026-09-01 真机抓拍实锤：旧页 opacity 淡出时左移残影区泛白
@@ -112,17 +259,18 @@ export default class EntryAbility extends UIAbility {
       hilog.error(DOMAIN, 'testTag', 'Failed to set immersive status bar. Cause: %{public}s', JSON.stringify(err));
     }
 
-    windowStage.loadContent('pages/Splash', (err) => {
+    windowStage.loadContent(this.desktopCompanion ? 'pages/VaultWindowPage' : 'pages/Splash', (err) => {
       if (err.code) {
         hilog.error(DOMAIN, 'testTag', 'Failed to load the content. Cause: %{public}s', JSON.stringify(err));
         return;
       }
       hilog.info(DOMAIN, 'testTag', 'Succeeded in loading the content.');
+      if (this.desktopCompanion) { return; }
       // 启动即恢复会员权益（queryPurchases 异步，不阻塞启动；失败保留旧值）
-      VipService.restore(this.context).catch(() => {
+      VipService.restore(this.context).then(() => { this.syncWidgetsToVip(); }).catch(() => {
         // IAP 环境异常（未签约设备等）静默：功能入口会在使用时给出提示
       });
-      // VIP 运行中复检（2026-09-20 审计④）：伺服器只在开启时刻过门禁，订阅过期后进程不死会一直跑。
+      // VIP 运行中复检（2026-09-20 审计④）：服务器只在开启时刻过门禁，订阅过期后进程不死会一直跑。
       // 进程级 10 分钟定时器（2026-10-13 用户四条规则：不重启 10 分钟内探测收回）——
       // restore 拉华为侧真值后本地踢；enforceFull 内置 10 分钟节流，周期多 5 秒保证每轮都能过闸
       setInterval(() => {
@@ -134,10 +282,24 @@ export default class EntryAbility extends UIAbility {
   onWindowStageDestroy(): void {
     // Main window is destroyed, release UI related resources
     hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onWindowStageDestroy');
+    if (this.desktopWindowLease !== undefined) {
+      fileIo.closeSync(this.desktopWindowLease);
+      this.desktopWindowLease = undefined;
+    }
     this.windowStage = null;
   }
 
+  // 系统切换深浅色：原生绘制的卡片颜色跟着换
+  onConfigurationUpdate(config: Configuration): void {
+    if (this.desktopCompanion) { return; }
+    if (WidgetStore.setColorMode(config.colorMode)) {
+      try { WidgetStore.refreshNotes(this.context.filesDir); } catch (e) { /* 卡片下次刷新时再换 */ }
+    }
+  }
+
   onForeground(): void {
+    if (this.desktopCompanion) { return; }
+    WidgetStore.setColorMode(this.context.config.colorMode);
     // Ability has brought to foreground
     hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onForeground');
     // VIP 复检（⑥b 完全体）：走 enforceFull=网络 restore（含⑥退款撤权）+本地踢，
@@ -166,9 +328,28 @@ export default class EntryAbility extends UIAbility {
     }
   }
 
+  // 会员状态变了（开通、到期、退款被收回）：桌面「查看笔记」卡片立即换成对应的样子
+  // （会员 = Obsidian 画面 + 点开小窗；非会员 = 文字 + 点开 App）。卡片进程自己读 vip_state.json。
+  private lastWidgetVip: boolean | undefined = undefined;
+
+  private syncWidgetsToVip(): void {
+    const vip = VipService.isVip();
+    if (this.lastWidgetVip === vip) { return; }
+    // 第一次也刷新：App 没开期间可能到期或被退款收回，卡片还停在会员的样子
+    this.lastWidgetVip = vip;
+    try { WidgetStore.refreshNotes(this.context.filesDir, true); } catch (e) { /* 卡片下次刷新时再变 */ }
+  }
+
   private enforceVipAndAi(): Promise<void> {
     this.vipCheckQueue = this.vipCheckQueue.then(async () => {
       await VipService.enforceFull(this.context);
+      this.syncWidgetsToVip();
+      if (!VipService.isVip() && AppStorage.get<boolean>('ignisReady') === true &&
+        (AppStorage.get<string>('webDavRuntimeKey') ?? '') !== '') {
+        await WebDavRuntime.disable().catch(() => {
+          hilog.warn(DOMAIN, 'Vitreus', 'Could not detach expired WebDAV mount; will retry entitlement enforcement');
+        });
+      }
       if (AppStorage.get<boolean>('aiRunning') === true && !VipService.isVip()) {
         const aiStatus = await AiLanApi.disable();
         if (aiStatus !== null) {
@@ -186,5 +367,11 @@ export default class EntryAbility extends UIAbility {
   onBackground(): void {
     // Ability has back to background
     hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onBackground');
+    // 回到桌面时刷新「查看笔记」卡片，刚在 App 里改的内容立即可见
+    try {
+      WidgetStore.refreshNotes(this.context.filesDir);
+    } catch (e) {
+      hilog.warn(DOMAIN, 'testTag', 'refresh note widgets failed');
+    }
   }
 }

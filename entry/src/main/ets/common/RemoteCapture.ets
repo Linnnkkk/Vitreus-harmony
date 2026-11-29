@@ -44,6 +44,7 @@ export interface RemoteCaptureOperation {
   templates: CapturePathTemplates;
   premium: boolean;
   clipFallbackPath?: string;
+  strictQuickPath?: boolean;
   webDavKey?: string;
 }
 
@@ -236,6 +237,42 @@ export class RemoteCaptureEngine {
     const slash = path.lastIndexOf('/');
     if (slash >= 0) { await this.mutate(op, 'mkdir', path.substring(0, slash)); }
   }
+  // 速记标题：正文第一个非空行（与 prepare 一致）
+  static quickTitle(text: string): string {
+    return text.replace(/\r/g, '').split('\n').filter((s: string) => s.trim() !== '')[0] ?? '速记';
+  }
+
+  // 速记写到哪个文件（与 prepare 同一规则；速记页据此预判是否要先用 Templater 模板建文件）
+  static quickTarget(title: string, capturedAt: number, templates: CapturePathTemplates, premium: boolean,
+    vaultName: string, strictPath: boolean = false): string {
+    if (!premium || templates.quickNotePath === '') { return 'Inbox.md'; }
+    const quick = CapturePathTemplate.expand(templates.quickNotePath,
+      CapturePathTemplate.makeValues(capturedAt, title, '速记', vaultName));
+    if (!quick.valid && strictPath) { throw new Error('保存路径无法展开：' + quick.error + '。内容已保留'); }
+    return quick.valid ? quick.path : 'Inbox.md';
+  }
+
+  // 读远程库里的文本文件（只读）；不存在返回 undefined
+  async readText(vaultId: string, path: string): Promise<string | undefined> {
+    const r = await this.call('GET', '/api/fs/readFile?vault=' + encodeURIComponent(vaultId) + '&path=' +
+      encodeURIComponent(path) + '&encoding=utf8');
+    if (r.status === 404) { return undefined; }
+    if (r.status !== 200) { throw this.rejection(r, true); }
+    return r.body;
+  }
+
+  // 远程库里这个文件是否已存在（只读，不改任何东西）
+  async fileExists(vaultId: string, path: string): Promise<boolean> {
+    const r = await this.call('GET', '/api/fs/readFile?vault=' + encodeURIComponent(vaultId) + '&path=' +
+      encodeURIComponent(path) + '&encoding=utf8');
+    if (r.status === 404 && r.contentType.toLowerCase().indexOf('application/json') >= 0) {
+      const error = JSON.parse(r.body) as Record<string, Object>;
+      if (error['code'] === 'ENOENT') { return false; }
+    }
+    if (r.status === 200) { return true; }
+    throw this.rejection(r, true);
+  }
+
   async prepare(op: RemoteCaptureOperation, vault: RemoteVault): Promise<void> {
     if (op.stage !== 'new') {
       if (op.vault !== vault.id) { throw new Error('已准备的记录不能改库，以免重复保存'); }
@@ -252,14 +289,15 @@ export class RemoteCaptureEngine {
       if (clip.ok) { title = clip.title.trim() || '网页剪藏'; site = clip.metadata.site || CapturePathTemplate.hostFromUrl(url); }
     }
     const values = CapturePathTemplate.makeValues(op.capturedAt, title, site, vault.name);
-    op.quickPath = 'Inbox.md';
-    if (op.premium) {
-      const quickValues = CapturePathTemplate.makeValues(op.capturedAt, title, '速记', vault.name);
-      const quick = CapturePathTemplate.expand(op.templates.quickNotePath, quickValues);
-      if (quick.valid) { op.quickPath = quick.path; }
-      if (CapturePathTemplate.validateHeading(op.templates.quickNoteHeading).valid) {
-        op.quickHeading = op.templates.quickNoteHeading.trim();
-      }
+    const recordRules: CapturePathTemplates = clip.ok ? {
+      version: op.templates.version,
+      quickNotePath: op.templates.clipRecordPath ?? op.templates.quickNotePath,
+      quickNoteHeading: op.templates.clipRecordHeading ?? op.templates.quickNoteHeading,
+      clipPath: op.templates.clipPath
+    } : op.templates;
+    op.quickPath = RemoteCaptureEngine.quickTarget(title, op.capturedAt, recordRules, op.premium, vault.name, op.strictQuickPath === true);
+    if (op.premium && CapturePathTemplate.validateHeading(recordRules.quickNoteHeading).valid) {
+      op.quickHeading = recordRules.quickNoteHeading.trim();
     }
     if (clip.ok) {
       let base = 'Clippings/' + values.today + ' ' + values.time + ' ' +
@@ -301,7 +339,7 @@ export class RemoteCaptureEngine {
     for (let suffix = 1; suffix <= 50; suffix += 1) {
       const path = suffix === 1 ? base : base.slice(0, -3) + ' (' + suffix.toString() + ').md';
       if (!CapturePathTemplate.validateRelativePath(path).valid) { throw new Error('剪藏路径过长或非法'); }
-      if ((await this.read(op, path)).status === 404) { return path; }
+      if (path !== op.quickPath && (await this.read(op, path)).status === 404) { return path; }
     }
     throw new Error('剪藏文件重名过多，请调整存储模板');
   }
@@ -401,7 +439,7 @@ export class RemoteCaptureEngine {
       throw new RemoteCaptureFailure('unknown', '索引写入或回读结果未知，请核对服务器');
     }
     } catch (e) {
-      if (!this.canFallback(e) || op.quickPath === 'Inbox.md' ||
+      if (op.strictQuickPath === true || !this.canFallback(e) || op.quickPath === 'Inbox.md' ||
         op.stage === 'indexWriting' || op.stage === 'indexUnknown') { throw RemoteCaptureEngine.asError(e); }
       // Local appendLine fallback deliberately drops the custom heading.
       op.quickPath = 'Inbox.md'; op.quickHeading = ''; op.before = ''; op.after = ''; op.existed = false;

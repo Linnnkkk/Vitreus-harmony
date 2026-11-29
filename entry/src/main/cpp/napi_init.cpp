@@ -29,7 +29,7 @@ static napi_value GetLanIps(napi_env env, napi_callback_info info) {
         if (!it->ifa_addr || it->ifa_addr->sa_family != AF_INET) continue;
         std::string name = it->ifa_name ? it->ifa_name : "";
         if (name == "lo") continue;
-        // 蜂窝网卡通常 rmnet/ccmni 前缀；usb 共享排除——伺服器只服务局域网
+        // 蜂窝网卡通常 rmnet/ccmni 前缀；usb 共享排除——服务器只服务局域网
         if (name.rfind("rmnet", 0) == 0 || name.rfind("ccmni", 0) == 0 || name.rfind("usb", 0) == 0) continue;
         char buf[INET_ADDRSTRLEN] = {0};
         const char *ip = inet_ntop(AF_INET,

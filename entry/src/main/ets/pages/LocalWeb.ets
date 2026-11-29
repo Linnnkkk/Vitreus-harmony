@@ -1,20 +1,26 @@
+import { floatingToolbarScript } from '../common/FloatingToolbar';
+import { ObsidianSession } from '../common/ObsidianSession';
 import { PdfExport } from '../common/PdfExport';
 import { WebDavSettings } from '../common/WebDavSettings';
 import { ServiceVaultApi, ServiceVaultStatus, ServiceVault } from '../common/ServiceVaultApi';
 import { http } from '@kit.NetworkKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
-import { fileIo as fs, picker, fileUri } from '@kit.CoreFileKit';
+import { FileLocationBridge } from '../common/FileLocationBridge';
+import { DISABLE_NOTE_VIBRATION, LOCAL_NOTE_METHODS, LocalNoteBridge, localClipboardScript } from '../common/LocalNoteBridge';
 import { webview } from '@kit.ArkWeb';
 import { common } from '@kit.AbilityKit';
 import { pasteboard, BusinessError } from '@kit.BasicServicesKit';
 import { router } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { ensurePermissions, LOCATION_PERMISSIONS } from '../common/AppPermissions';
 import { getStatusbarHeightVp } from '../common/SafeArea';
 import { getObsidianInsetScript } from '../common/ObsidianInset';
+import { themeFolderScript } from '../common/ObsidianThemeFolder';
+import { DESKTOP_EDGE_PROXY, DesktopEdgeBridge, DesktopWindowBar, desktopWebChrome, isDesktopWindowDevice } from '../components/DesktopWindowBar';
 import { LanShareApi, LanShareStatus } from '../common/LanShareApi';
+import { PublicShareApi, PublicShareStatus } from '../common/PublicShareApi';
 import { VipService } from '../common/VipService';
-import { WebPopupSheet } from '../common/WebPopupSheet';
+import { LocalNotePopup } from '../common/LocalNotePopup';
+import { NOTE_BACK_SCRIPT, WebBackProbe } from '../common/WebBackProbe';
 import { isObsidianUri, obsidianUriScript } from '../common/ObsidianUri';
 import { OpenMarkdown } from '../common/OpenMarkdown';
 import { SrvSafetyDialog } from '../common/SrvSafetyDialog';
@@ -22,6 +28,10 @@ import { UpdateNoticeDialog, UPDATE_NOTICE_ID } from '../components/UpdateNotice
 import { NoticeState } from '../common/NoticeState';
 import { BackgroundLease } from '../common/BackgroundLease';
 import { AiLanApi, AiLanStatus } from '../common/AiLanApi';
+import { WidgetSnapshot } from '../common/WidgetSnapshot';
+import { WidgetStore, WIDGET_NOTE, WIDGET_COMMAND, BLOCK_WIDTH } from '../common/WidgetStore';
+import { CommandCache, LIST_COMMANDS_JS } from '../common/CommandCache';
+import { NEW_VAULT_WINDOW_URI, startVaultWindow, supportsVaultWindow, vaultWindowLabel, VAULT_WINDOW_ORIGIN } from '../common/VaultWindow';
 
 // Deliberately excludes pairing codes, fingerprints and device identifiers from the Web state.
 interface LocalAiPanelState {
@@ -40,18 +50,6 @@ interface ActiveVaultSnapshot {
   id: string;
 }
 
-// 页面→App 的剪贴板读取入口（javaScriptProxy 注入为 window.vtClip）：只转交给页面壳，不在此处处理权限
-class ClipBridge {
-  handler: (id: number) => void = (id: number): void => {};
-  read(id: number): void {
-    this.handler(id);
-  }
-  revealHandler: (path: string, vault: string) => void = (path: string, vault: string): void => {};
-  reveal(path: string, vault: string): void {
-    this.revealHandler(path, vault);
-  }
-}
-
 // 本地模式全屏壳：ignis server 就在本机 6791，无需登录/Basic Auth
 // 沉浸式：无返回键/无日志面板，切模式靠网页内悬浮球 ‹（对齐 VPS 模式）
 @Entry
@@ -63,24 +61,37 @@ struct LocalWeb {
     () => this.pageAlive && this.localVisible,
     (url: string): boolean => /^http:\/\/127\.0\.0\.1:6791(?:\/|$)/.test(url));
   private url: string = 'http://127.0.0.1:6791';
-  private clipBridge: ClipBridge = new ClipBridge();
+  private fileLocation: FileLocationBridge = new FileLocationBridge(
+    () => this.getUIContext().getHostContext() as common.UIAbilityContext,
+    () => this.isLocalFileLocationCurrent(),
+    (message: string) => this.getUIContext().getPromptAction().showToast({ message, duration: 3000 }));
+  private clipBridge: LocalNoteBridge = new LocalNoteBridge(this.fileLocation, this.webController,
+    () => this.getUIContext().getHostContext() as common.UIAbilityContext,
+    () => this.pageAlive, (url: string) => /^http:\/\/127\.0\.0\.1:6791(?:\/|$)/.test(url));
+  // 桌面卡片在 App 已打开时的请求：EntryAbility.onNewWant 递增，本页直接执行
+  @StorageLink('openRequestTick') @Watch('onOpenRequestTick') private openRequestTick: number = 0;
+  @StorageLink('webDavVaultListRevision') @Watch('onWebDavVaultListChanged') private webDavVaultListRevision: number = 0;
+  @StorageProp('miniEntering') private miniEntering: boolean = false;
   @State private lastBackTime: number = 0;
   @State private exitTime: number = 0;
-  // 伺服器凭证保存流程：安全提示弹窗 + 暂存（srv-cred-form / srv-cred 两入口共用，确认后 confirmSrvCred 落库）
+  private backProbe: WebBackProbe = new WebBackProbe();
+  // 服务器凭证保存流程：安全提示弹窗 + 暂存（srv-cred-form / srv-cred 两入口共用，确认后 confirmSrvCred 落库）
   @State private srvSafetyShow: boolean = false;
   private pendingCredUser: string = '';
   private pendingCredPass: string = '';
   // 网页弹窗（window.open / OAuth）：Custom Frames 等插件会在 iframe 里弹登录窗，
   // ArkWeb 宿主必须接住（不接=渲染进程阻塞、点击无响应）。issue#3
   @State private popupShow: boolean = false;
-  @State private popupHost: string = '';
   @State private popupEpoch: number = 0;
   // Obsidian 1.13.7 兼容性公告：本地 Web 入口也要覆盖，仍按同一公告 ID 只展示一次。
   @State private showUpdateNotice: boolean = false;
   // Obsidian 前端自己启动要几秒（加载 app.js、建索引），期间 Web 是空白——盖一层深色载入层，
   // 轮询到 .workspace 出现再淡出，避免用户看到几秒白屏
   @State private loadingCover: boolean = true;
-  private coverPolling: boolean = false;
+  @State private coverFailed: boolean = false;
+  private coverEpoch: number = 0;
+  private coverDeadline: number = -1;
+  private coverPollTimer: number = -1;
   private readonly updateNoticeId: string = UPDATE_NOTICE_ID;
   private updateNoticeTimer: number = -1;
   private noticeFilesDir: string = '';
@@ -91,72 +102,11 @@ struct LocalWeb {
     this.srvAction('credentials');
   }
 
-  private revealBusy: boolean = false;
-
-  private async revealFileLocation(virtualPath: string, vaultId: string): Promise<void> {
-    if (!this.pageAlive || !this.localVisible || this.revealBusy) { return; }
-    this.revealBusy = true;
-    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+  private isLocalFileLocationCurrent(): boolean {
     try {
-      if (vaultId.indexOf('/') >= 0) { throw new Error('invalid vault'); }
-      const relative = virtualPath.replace(/^\/+/, '').replace(/\/+$/, '');
-      const parts: string[] = [vaultId];
-      if (relative !== '') { parts.push(...relative.split('/')); }
-      if (parts.length === 0 || parts.some((part: string): boolean =>
-        part === '' || part === '.' || part === '..' || part.indexOf('\\') >= 0 || part.indexOf('\u0000') >= 0)) {
-        throw new Error('invalid path');
-      }
-      const status = await ServiceVaultApi.status();
-      if (!this.pageAlive || !this.localVisible) { return; }
-      if (status === null) { throw new Error('vault status unavailable'); }
-      const vault = status.availableVaults.find((item: ServiceVault): boolean => item.id === parts[0]);
-      if (vault === undefined) { throw new Error('unknown vault'); }
-      if (vault.remote) {
-        this.getUIContext().getPromptAction().showToast({
-          message: '这是 WebDAV 远程笔记，文件保存在服务器上，没有手机本地目录', duration: 3000
-        });
-        return;
-      }
-      const root = AppStorage.get<string>('vaultRootPath') ?? '';
-      if (root === '') { throw new Error('vault root unavailable'); }
-      let target: string = root;
-      for (const part of parts) {
-        target += '/' + part;
-        if (fs.lstatSync(target).isSymbolicLink()) { throw new Error('symbolic link is unsupported'); }
-      }
-      const directory = fs.statSync(target).isDirectory() ? target : target.substring(0, target.lastIndexOf('/'));
-      const directoryUri = fileUri.getUriFromPath(directory);
-      // Tablets behave like a PC in every mode (pad or PC mode); only phones are separate.
-      if (deviceInfo.deviceType === '2in1' || deviceInfo.deviceType === 'desktop' || deviceInfo.deviceType === 'tablet') {
-        // Desktop reveal opens the file manager; selecting a document is a different action.
-        await context.startAbility({
-          bundleName: 'com.huawei.hmos.filemanager',
-          abilityName: 'MainAbility',
-          parameters: { fileUri: directoryUri }
-        });
-      } else if (deviceInfo.deviceType === 'phone') {
-        // Huawei file manager integration: directory navigation needs device verification.
-        // Do not substitute a document-selection sheet for this action on phones.
-        await context.startAbility({
-          bundleName: 'com.huawei.hmos.filemanager',
-          abilityName: 'MainAbility',
-          parameters: { fileUri: directoryUri }
-        });
-      } else {
-        const options = new picker.DocumentSelectOptions();
-        options.defaultFilePathUri = directoryUri;
-        options.maxSelectNumber = 1;
-        await new picker.DocumentViewPicker(context).select(options);
-      }
-    } catch (error) {
-      const failure = error as BusinessError;
-      // Closing the picker is not an opening failure.
-      if (failure.code !== 13900042 && this.pageAlive && this.localVisible) {
-        console.warn('[reveal] failed: ' + JSON.stringify(error));
-        this.getUIContext().getPromptAction().showToast({ message: '无法打开文件所在目录，请检查文件是否存在及目录访问权限', duration: 3000 });
-      }
-    } finally {
-      this.revealBusy = false;
+      return this.pageAlive && this.localVisible && /^http:\/\/127\.0\.0\.1:6791(?:\/|$)/.test(this.webController.getUrl());
+    } catch (_) {
+      return false;
     }
   }
 
@@ -182,7 +132,7 @@ struct LocalWeb {
         AppStorage.setOrCreate('lanShareUser', user);
         AppStorage.setOrCreate('lanSharePass', pass);
         if (!VipService.isVip()) {
-          this.getUIContext().getPromptAction().showToast({ message: '凭证已保存，开通会员后即可手动开启伺服器', duration: 2600 });
+          this.getUIContext().getPromptAction().showToast({ message: '凭证已保存，开通会员后即可手动开启服务器', duration: 2600 });
           this.safeRun('window.__vtSrvClose&&window.__vtSrvClose();');
           router.pushUrl({ url: 'pages/VipPanelPage' });
           return;
@@ -198,10 +148,16 @@ struct LocalWeb {
         if (action === 'toggle' && status.running) {
           result = await LanShareApi.disable();
         } else if (action === 'tls') {
-          const on = !LanShareApi.tlsPreferred();
+          // A running server switches relative to what it actually serves; a restart needs the
+          // saved credentials and membership, otherwise say so instead of flipping the preference.
+          if (status.running && (user === '' || pass === '' || !VipService.isVip())) {
+            this.getUIContext().getPromptAction().showToast({ message: '切换连接方式需要有效的访问凭证和会员资格', duration: 2600 });
+            return;
+          }
+          const on = status.running ? status.tls !== true : !LanShareApi.tlsPreferred();
           AppStorage.setOrCreate('lanShareTls', on);
-          if (!status.running || user === '' || pass === '' || !VipService.isVip()) { return; }
-          result = await LanShareApi.enable(user, pass, AppStorage.get<number>('lanSharePort') ?? 0);
+          if (!status.running) { return; }
+          result = await LanShareApi.enable(user, pass, AppStorage.get<number>('lanSharePort') ?? 0, on);
         } else if (user !== '' && pass !== '' && VipService.isVip()) {
           result = await LanShareApi.enable(user, pass, AppStorage.get<number>('lanSharePort') ?? 0);
         }
@@ -213,7 +169,7 @@ struct LocalWeb {
         BackgroundLease.reconcile(context);
         if (action === 'tls' && result.running && this.srvCurrent(epoch)) {
           this.getUIContext().getPromptAction().showToast({
-            message: result.tls === true ? '已切换为加密连接，请用新的 https 地址访问' : '已切换为普通连接，请用新的 http 地址访问',
+            message: result.tls === true ? '已切换为内网加密，请用新的 https 地址访问' : '已切换为普通连接，请用新的 http 地址访问',
             duration: 2600
           });
         }
@@ -225,10 +181,44 @@ struct LocalWeb {
       if (this.srvCurrent(epoch)) { this.pushSrvState(); }
     }
   }
+  // Starting public access requires a running server and membership.
+  // An existing tunnel can still be stopped after membership expires.
+  private async pubAction(enable: boolean): Promise<void> {
+    if (!this.pageAlive || !this.localVisible || this.srvBusy) { return; }
+    const epoch = ++this.srvEpoch;
+    this.srvBusy = true;
+    this.safeRun('if(window.__vtSrvState){window.__vtSrvState.busy=true;window.__vtSrvSync&&window.__vtSrvSync();}');
+    try {
+      const lan = await LanShareApi.status();
+      if (!this.srvCurrent(epoch)) { return; }
+      if (enable && (lan === null || !lan.running || !VipService.isVip())) { return; }
+      const status = enable ? await PublicShareApi.enable() : await PublicShareApi.disable();
+      if (!this.srvCurrent(epoch)) { return; }
+      if (status === null) {
+        this.getUIContext().getPromptAction().showToast({ message: '公网操作失败，请稍后重试' });
+      } else if (status.error === 'relay-not-configured') {
+        this.getUIContext().getPromptAction().showToast({ message: '公网访问暂不可用' });
+      } else if (status.error === 'relay-unavailable') {
+        this.getUIContext().getPromptAction().showToast({ message: '暂时无法建立公网连接，请稍后重试' });
+      }
+    } catch (e) {
+      if (this.srvCurrent(epoch)) {
+        this.getUIContext().getPromptAction().showToast({ message: '公网操作失败，请稍后重试' });
+      }
+    } finally {
+      this.srvBusy = false;
+      if (this.srvCurrent(epoch)) { this.pushSrvState(); }
+    }
+  }
+
   // 状态栏高度(vp)：横屏平板时钟会压住 Obsidian 顶部UI(issue#1)，Web 从状态栏下开始布局
   @State private sbH: number = 0;
+  private mountedKeyAtLoad: string = '';
 
   aboutToAppear() {
+    this.mountedKeyAtLoad = AppStorage.get<string>('webDavRuntimeKey') ?? '';
+    AppStorage.setOrCreate('obsidianPageAlive', true);
+    ObsidianSession.appCtrl = this.webController;
     const remoteId = AppStorage.get<string>('webDavOpenVault') ?? '';
     const preferLocal = AppStorage.get<boolean>('webDavPreferLocal') === true;
     const localId = AppStorage.get<string>('webDavLocalVault') ?? '';
@@ -239,18 +229,20 @@ struct LocalWeb {
       AppStorage.setOrCreate('webDavPreferLocal', false);
     } else if (preferLocal) {
       if (localId !== '') {
-        this.url = 'http://127.0.0.1:6791/?vault=' + encodeURIComponent(localId);
+        const pending = OpenMarkdown.parseRequest(AppStorage.get<string>('openRequest'));
+        const key = pending?.kind === 'local' && pending.vault === localId ? 'vault' : 'vtLocalFallback';
+        this.url = 'http://127.0.0.1:6791/?' + key + '=' + encodeURIComponent(localId);
       }
       AppStorage.setOrCreate('webDavPreferLocal', false);
       AppStorage.setOrCreate('webDavOpenVault', '');
     }
-    this.clipBridge.handler = (id: number): void => { this.readClipboardForWeb(id); };
-    this.clipBridge.revealHandler = (path: string, vault: string): void => { this.revealFileLocation(path, vault); };
+    // Older releases have no marker. Establish it when their first workspace is ready.
+    PersistentStorage.persistProp('lastPresentedVaultRootUri', 'uninitialized');
     // 放行 iframe 第三方 cookie：Custom Frames 等插件嵌的站点（百度/Google）登录依赖
     // 3P cookie，内核默认不发不收导致"请开启cookie"无法登录（issue#3）
     webview.WebCookieManager.putAcceptThirdPartyCookieEnabled(true);
     this.refreshSafeArea();
-    // 伺服器面板依赖的持久键（与 LanServerPage 幂等共持）
+    // 服务器面板依赖的持久键（与 LanServerPage 幂等共持）
     PersistentStorage.persistProp('lanShareUser', '');
     PersistentStorage.persistProp('lanSharePass', '');
     PersistentStorage.persistProp('lanSharePort', 0);
@@ -265,41 +257,95 @@ struct LocalWeb {
     });
   }
 
-  private startCoverPoll(): void {
-    if (this.coverPolling || !this.loadingCover) {
-      return;
+  private stopCoverWatch(): void {
+    this.coverEpoch++;
+    if (this.coverDeadline !== -1) {
+      clearTimeout(this.coverDeadline);
+      this.coverDeadline = -1;
     }
-    this.coverPolling = true;
-    const t0 = Date.now();
-    const tick = () => {
-      if (!this.loadingCover || !this.pageAlive) {
-        return;
-      }
-      if (Date.now() - t0 > 20000) {
-        this.hideCover();
-        return;
-      }
+    if (this.coverPollTimer !== -1) {
+      clearInterval(this.coverPollTimer);
+      this.coverPollTimer = -1;
+    }
+  }
+
+  private startCoverWatch(recover: boolean = false): void {
+    if (!this.pageAlive || !this.loadingCover) { return; }
+    this.stopCoverWatch();
+    this.coverFailed = false;
+    const epoch = this.coverEpoch;
+    this.coverDeadline = setTimeout(() => {
+      if (epoch !== this.coverEpoch) { return; }
+      if (recover) { this.failCover(); } else { this.startCoverWatch(true); }
+    }, recover ? 5000 : 20000);
+    if (recover) { this.startCoverPoll(true); }
+  }
+
+  private startCoverPoll(recover: boolean = false): void {
+    if (!this.loadingCover || this.coverFailed || this.coverDeadline === -1 || this.coverPollTimer !== -1) { return; }
+    const epoch = this.coverEpoch;
+    const rootUri = AppStorage.get<string>('nodeVaultConfigUri');
+    const presentedRoot = AppStorage.get<string>('lastPresentedVaultRootUri') ?? 'uninitialized';
+    const forcePicker = rootUri !== undefined && presentedRoot !== 'uninitialized' && rootUri !== presentedRoot;
+    let pending = false;
+    const tick = (): void => {
+      if (pending || epoch !== this.coverEpoch || !this.pageAlive) { return; }
       try {
-        this.webController.runJavaScript("(function(){return !!document.querySelector('.workspace')&&!document.querySelector('.app-container.mod-loading');})()")
-          .then((r: string) => {
-            if (r === 'true') {
+        pending = true;
+        const script = `(() => {
+          if (location.origin !== 'http://127.0.0.1:6791') return '';
+          const manager = () => document.querySelector('.modal-overlay .vault-list');
+          if (manager()) return 'manager';
+          if (!${forcePicker} && document.querySelector('.workspace') && !document.querySelector('.app-container.mod-loading')) return 'workspace';
+          if (!window.IgnisUI?.VaultManager || typeof window.require !== 'function') return '';
+          // When no vault is configured, Ignis may already be opening its own manager.
+          // Give that path the normal boot window before attempting recovery ourselves.
+          if (${recover} || (${forcePicker} && window.__vaultConfig?.id)) {
+            window.require('electron').ipcRenderer.sendSync('starter');
+            if (manager()) return 'manager';
+          }
+          return '';
+        })()`;
+        this.webController.runJavaScript(script)
+          .then((result: string): void => {
+            if (epoch !== this.coverEpoch) { return; }
+            const managerReady = result === 'manager' || result === '"manager"';
+            const workspaceReady = result === 'workspace' || result === '"workspace"';
+            if (managerReady || workspaceReady) {
+              if (rootUri !== undefined && (managerReady || presentedRoot === 'uninitialized')) {
+                AppStorage.setOrCreate('lastPresentedVaultRootUri', rootUri);
+              }
               this.hideCover();
-            } else {
-              setTimeout(tick, 250);
             }
           })
-          .catch(() => { setTimeout(tick, 400); });
-      } catch (e) {
-        // Web 已解绑（页面已离开）：停止轮询
+          .catch((): void => {})
+          .finally((): void => { pending = false; });
+      } catch (err) {
+        pending = false;
       }
     };
+    this.coverPollTimer = setInterval(tick, 250);
     tick();
   }
 
-  private hideCover(): void {
-    if (!this.pageAlive) {
-      return;
+  private failCover(): void {
+    if (!this.pageAlive || !this.loadingCover) { return; }
+    this.stopCoverWatch();
+    this.coverFailed = true;
+  }
+
+  private retryCover(): void {
+    this.startCoverWatch();
+    try {
+      this.webController.loadUrl(this.url);
+    } catch (err) {
+      this.failCover();
     }
+  }
+
+  private hideCover(): void {
+    if (!this.pageAlive) { return; }
+    this.stopCoverWatch();
     this.getUIContext().animateTo({ duration: 260, curve: Curve.EaseOut }, () => {
       this.loadingCover = false;
     });
@@ -319,46 +365,6 @@ struct LocalWeb {
     }
   }
 
-  // 网页读剪贴板：按需申请 READ_PASTEBOARD，ArkTS 读出文本后回填给页面里挂起的 Promise
-  private async readClipboardForWeb(id: number): Promise<void> {
-    const canRead = (): boolean => {
-      if (!this.pageAlive) { return false; }
-      try {
-        return /^http:\/\/127\.0\.0\.1:6791(?:\/|$)/.test(this.webController.getUrl());
-      } catch (err) {
-        // Web may already be detached while a permission/read request is pending.
-        return false;
-      }
-    };
-    if (!canRead()) { return; }
-    let text: string = '';
-    hilog.info(0x0000, 'VtClip', 'read request id=%{public}d', id);
-    try {
-      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
-      const granted = await ensurePermissions(ctx, ['ohos.permission.READ_PASTEBOARD']);
-      // Permission UI may hide this page temporarily; pageAlive tracks destruction.
-      if (!canRead()) { return; }
-      if (granted) {
-        const data = await pasteboard.getSystemPasteboard().getData();
-        if (!canRead()) { return; }
-        text = data.getPrimaryText() ?? '';
-        // Do not feed a copied one-time pairing secret back to vault plugins/AI.
-        if (text.indexOf('"pairingCode"') >= 0 && text.indexOf('"fingerprint"') >= 0 &&
-          text.indexOf('"deviceId"') >= 0) {
-          text = '';
-        }
-        hilog.info(0x0000, 'VtClip', 'read ok id=%{public}d len=%{public}d', id, text.length);
-      } else {
-        hilog.warn(0x0000, 'VtClip', 'permission not granted id=%{public}d', id);
-      }
-    } catch (err) {
-      hilog.error(0x0000, 'VtClip', 'read failed: %{public}s', JSON.stringify(err));
-    }
-    if (canRead()) {
-      this.safeRun('window.__vtClipDone&&window.__vtClipDone(' + id.toString() + ',' + JSON.stringify(text) + ')');
-    }
-  }
-
   private injectObsidianInset(): void {
     // 立即注入 + 延迟补注：Obsidian 启动期可能重建 head，样式被冲掉时再补一次
     const run = () => { this.safeRun(getObsidianInsetScript(this.sbH)); };
@@ -367,7 +373,7 @@ struct LocalWeb {
     setTimeout(run, 4000);
   }
 
-  // ── 伺服器面板：状态回推（网页侧 __vtSrvSync 渲染）──
+  // ── 服务器面板：状态回推（网页侧 __vtSrvSync 渲染）──
   private vaultPanelBusy: boolean = false;
   private vaultPanelSeq: number = 0;
   private async refreshVaultPanel(): Promise<void> {
@@ -401,6 +407,164 @@ struct LocalWeb {
     } finally {
       this.vaultPanelBusy = false;
       await this.refreshVaultPanel();
+    }
+  }
+
+  // ── 桌面「查看笔记」卡片：主 App 不再在后台截图（太耗电、会卡），卡片画面只在用户点开小窗或点 ↻ 时生成。
+  // 这里只做一件很轻的事：每 15 秒记一次「哪个插件渲染哪种代码块 / 注册了哪种后缀」，
+  // 小窗与刷新据此只加载必要的插件；非会员卡片据此隐藏插件查询语句。
+  private snapTimer: number = -1;
+  private snapRegistry: string = '';
+
+  private stopWidgetSnapshots(): void {
+    if (this.snapTimer !== -1) {
+      clearInterval(this.snapTimer);
+      this.snapTimer = -1;
+    }
+  }
+
+  private startWidgetSnapshots(): void {
+    this.stopWidgetSnapshots();
+    if (!this.pageAlive || !this.localVisible) { return; }
+    // 不能立刻执行：onPageShow 时 Web 组件可能还没绑定，runJavaScript 会同步抛错（上一版就是这样闪退的）
+    this.snapTimer = setInterval(() => { this.syncWidgetSnapshots(); }, 15000);
+  }
+
+  private flushWidgetSnapshots(): void {
+    this.stopWidgetSnapshots();
+  }
+
+  private syncWidgetSnapshots(): void {
+    if (!this.pageAlive || !this.localVisible) { return; }
+    try {
+      const filesDir = (this.getUIContext().getHostContext() as common.UIAbilityContext).filesDir;
+      const vault = AppStorage.get<string>('obsidianVault') ?? '';
+      if (vault === '') { return; }
+      const fingerprint = WebDavSettings.runtimeFingerprint(vault, this.mountedKeyAtLoad);
+      if (fingerprint !== '' && !WebDavSettings.runtimeMatches(filesDir, vault, fingerprint)) { return; }
+      this.webController.runJavaScript('JSON.stringify(window.__vtRenderReg||null)', (err: BusinessError, result: string) => {
+        if (err || !this.pageAlive || (AppStorage.get<string>('obsidianVault') ?? '') !== vault ||
+          WebDavSettings.runtimeFingerprint(vault) !== fingerprint ||
+          (fingerprint !== '' && !WebDavSettings.runtimeMatches(filesDir, vault, fingerprint))) { return; }
+        let raw = String(result ?? '');
+        try { const parsed = JSON.parse(raw) as Object; if (typeof parsed === 'string') { raw = parsed; } } catch (e) { return; }
+        if (raw === '' || raw === 'null') { return; }
+        const registryKey = fingerprint + ':' + raw;
+        if (registryKey === this.snapRegistry) { return; }
+        try {
+          WidgetSnapshot.saveRegistry(filesDir, JSON.parse(raw) as Object, fingerprint);
+          this.snapRegistry = registryKey;
+        } catch (e) { /* 下次再存 */ }
+      });
+      this.autoShotCards(filesDir);
+      this.cacheCommands(filesDir);
+    } catch (e) {
+      // Web 还没绑定或已解绑：下一轮再记
+    }
+  }
+
+  // ── 打开 Vitreus 时顺手更新桌面「查看笔记」卡片（会员，1.5.0）：
+  // 只在本页在前台时、每 15 秒看一眼；只处理卡片上的笔记里「改过（比卡片画面新）且已停手 3 秒」的那篇；
+  // 每篇最多 10 分钟一次，一次只截一篇；截图在页面外离屏完成，不打扰正在看的界面，只截当前主题。
+  private autoShotBusy: boolean = false;
+  private autoShotAt: Map<string, number> = new Map<string, number>();
+
+  private evalPage(js: string): Promise<string> {
+    return new Promise<string>((resolve) => {
+      try {
+        this.webController.runJavaScript(js).then((result: string) => {
+          let value = result ?? '';
+          try { const parsed = JSON.parse(value) as Object; if (typeof parsed === 'string') { value = parsed; } } catch (e) { /* 原样 */ }
+          resolve(value);
+        }).catch(() => { resolve(''); });
+      } catch (e) {
+        resolve('');
+      }
+    });
+  }
+
+  // 命令卡片（会员）：桌面上有命令卡片时，每 10 分钟记一次当前库的命令列表，给卡片设置页选
+  private commandsAt: Map<string, number> = new Map<string, number>();
+
+  private async cacheCommands(filesDir: string): Promise<void> {
+    const vault = AppStorage.get<string>('obsidianVault') ?? '';
+    if (vault === '' || !VipService.isVip() || Date.now() - (this.commandsAt.get(vault) ?? 0) < 10 * 60 * 1000) { return; }
+    const fingerprint = WebDavSettings.runtimeFingerprint(vault, this.mountedKeyAtLoad);
+    if (fingerprint !== '' && !WebDavSettings.runtimeMatches(filesDir, vault, fingerprint)) { return; }
+    const all = WidgetStore.loadAll(filesDir);
+    if (!Object.keys(all).some((id: string) => WidgetStore.normalize(all[id]).kind === WIDGET_COMMAND)) { return; }
+    const raw = await this.evalPage(LIST_COMMANDS_JS);
+    if ((AppStorage.get<string>('obsidianVault') ?? '') !== vault || WebDavSettings.runtimeFingerprint(vault) !== fingerprint ||
+      (fingerprint !== '' && !WebDavSettings.runtimeMatches(filesDir, vault, fingerprint))) { return; }
+    if (CommandCache.save(filesDir, WebDavSettings.cacheVault(vault, fingerprint), raw)) { this.commandsAt.set(vault, Date.now()); }
+  }
+
+  private async autoShotCards(filesDir: string): Promise<void> {
+    if (this.autoShotBusy || !this.pageAlive || !this.localVisible || !VipService.isVip()) { return; }
+    const vault = AppStorage.get<string>('obsidianVault') ?? '';
+    if (vault === '') { return; }
+    const fingerprint = WebDavSettings.runtimeFingerprint(vault, this.mountedKeyAtLoad);
+    if (fingerprint !== '' && !WebDavSettings.runtimeMatches(filesDir, vault, fingerprint)) { return; }
+    const cacheVault = WebDavSettings.cacheVault(vault, fingerprint);
+    const current = (): boolean => this.pageAlive && this.localVisible && VipService.isVip() &&
+      (AppStorage.get<string>('obsidianVault') ?? '') === vault && WebDavSettings.runtimeFingerprint(vault) === fingerprint &&
+      (fingerprint === '' || WebDavSettings.runtimeMatches(filesDir, vault, fingerprint));
+    const files: string[] = [];
+    const all = WidgetStore.loadAll(filesDir);
+    for (const id of Object.keys(all)) {
+      const c = WidgetStore.normalize(all[id]);
+      if (c.kind === 'NoteCard' && WidgetStore.sameVault(c, vault, fingerprint) &&
+        c.file !== '' && !files.includes(c.file)) { files.push(c.file); }
+    }
+    if (files.length === 0) { return; }
+    const now = Date.now();
+    this.autoShotBusy = true;
+    try {
+      const mtimes = await this.evalPage('(function(){var o={};' + JSON.stringify(files) +
+        '.forEach(function(p){var f=window.app&&app.vault.getAbstractFileByPath(p);o[p]=f&&f.stat?f.stat.mtime:0;});return JSON.stringify(o);})()');
+      if (!current()) { return; }
+      let map: Record<string, number> = {};
+      try { map = JSON.parse(mtimes) as Record<string, number>; } catch (e) { return; }
+      for (const file of files) {
+        const mtime = Number(map[file] ?? 0);
+        if (mtime <= 0 || now - mtime < 3000) { continue; }
+        if (now - (this.autoShotAt.get(file) ?? 0) < 10 * 60 * 1000) { continue; }
+        const snap = WidgetSnapshot.get(filesDir, cacheVault, file);
+        let shotAt = 0;
+        if (snap !== undefined) {
+          for (const k of Object.keys(snap.shots)) { shotAt = Math.max(shotAt, snap.shots[k].at ?? 0); }
+        }
+        if (mtime <= shotAt + 2000) { continue; }
+        this.autoShotAt.set(file, now);
+        const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+        const evaluate = async (js: string): Promise<string> => {
+          if (!current()) { return ''; }
+          const result = await this.evalPage(js);
+          return current() ? result : '';
+        };
+        await evaluate(WidgetSnapshot.installScript(context));
+        if (!current()) { return; }
+        // 按卡片尺寸分工：2×4 截插件代码块；4×4 / 非 Markdown 截整篇；2×2 只显示文字不用截
+        if (WidgetStore.needsBlocks(filesDir, vault, file, fingerprint)) {
+          await WidgetSnapshot.shootBlocksAndSave(evaluate, filesDir, cacheVault, file, BLOCK_WIDTH, 30000, () => !current());
+        }
+        if (!current()) { return; }
+        if (WidgetStore.needsFull(filesDir, vault, file, fingerprint)) {
+          const widths = WidgetStore.widthsFor(filesDir, vault, file, fingerprint);
+          const result = await WidgetSnapshot.shootAndSave(evaluate, filesDir, cacheVault, file, widths, 30000, [''], () => !current());
+          if (result === 'ok' && current()) {
+            const dark = (await evaluate("document.body.classList.contains('theme-dark')?'1':'0'")) === '1';
+            if (!current()) { return; }
+            for (const w of widths) {
+              WidgetSnapshot.dropSlot(filesDir, cacheVault, file, WidgetSnapshot.shotKey(w, dark ? 'light' : 'dark'));
+            }
+          }
+        }
+        if (current()) { await ObsidianSession.updateCards(filesDir, vault, fingerprint); }
+        return;
+      }
+    } finally {
+      this.autoShotBusy = false;
     }
   }
 
@@ -455,6 +619,8 @@ struct LocalWeb {
     try {
       const vault = await this.readActiveVault();
       if (!this.activeVaultCurrent(epoch)) { return; }
+      // 记下 Obsidian 当前打开的库：桌面卡片点开同一个库的笔记时直接在页面里打开，不重新加载
+      if (vault !== '') { AppStorage.setOrCreate('obsidianVault', vault); }
       if (vault !== '') {
         WebDavSettings.consumeAutoOpen(this.getUIContext().getHostContext() as common.UIAbilityContext, vault);
       }
@@ -486,6 +652,7 @@ struct LocalWeb {
   }
 
   private lastSrvAddr: string = '';
+  private lastPubUrl: string = '';
   private pushSrvState(): void {
     if (!this.pageAlive || !this.localVisible) { return; }
     const srvEpoch = this.srvEpoch;
@@ -501,8 +668,15 @@ struct LocalWeb {
       }
       this.pushAiState();
     });
-    LanShareApi.status().then((st: LanShareStatus | null) => {
+    LanShareApi.status().then(async (st: LanShareStatus | null) => {
       if (!this.srvCurrent(srvEpoch) || srvSeq !== this.srvStatusSeq || this.srvBusy) { return; }
+      // Public access only exists while the server runs.
+      let pub: PublicShareStatus | null = null;
+      if (st !== null && st.running) {
+        try { pub = await PublicShareApi.status(); } catch (e) { pub = null; }
+      }
+      if (!this.srvCurrent(srvEpoch) || srvSeq !== this.srvStatusSeq || this.srvBusy) { return; }
+      this.lastPubUrl = pub !== null && pub.enabled && pub.running ? pub.url : '';
       if (st === null) {
         this.safeRun('if(window.__vtSrvState){window.__vtSrvState.known=false;window.__vtSrvState.busy=false;window.__vtSrvSync&&window.__vtSrvSync();}');
         return;
@@ -510,7 +684,8 @@ struct LocalWeb {
       let js: string;
       if (st !== null && st.running) {
         this.lastSrvAddr = LanShareApi.fullAddr(st);
-        js = JSON.stringify({ running: true, known: true, busy: false, addr: this.lastSrvAddr, user: st.user, tls: LanShareApi.tlsPreferred(), vip: VipService.isVip() });
+        js = JSON.stringify({ running: true, known: true, busy: false, addr: this.lastSrvAddr, user: st.user, tls: st.tls === true, vip: VipService.isVip(),
+          pubKnown: pub !== null, pubEnabled: pub !== null && pub.enabled, pubUrl: this.lastPubUrl });
       } else {
         const u = AppStorage.get<string>('lanShareUser') ?? '';
         js = JSON.stringify({ running: false, known: true, busy: false, addr: '', user: u, tls: LanShareApi.tlsPreferred(), vip: VipService.isVip() });
@@ -668,9 +843,21 @@ struct LocalWeb {
     }
   }
 
+  private onWebDavVaultListChanged(): void {
+    if (this.webDavVaultListRevision === 0 || !this.localVisible || !this.openDocumentReady) { return; }
+    this.safeRun(`(function () {
+      if (location.origin === 'http://127.0.0.1:6791' && typeof window.__vtRefreshVaultList === 'function') {
+        window.__vtRefreshVaultList().catch(() => {});
+      }
+    })();`);
+  }
+
   onPageShow() {
+    this.desktopWindowActive = true;
     this.localVisible = true;
+    this.onWebDavVaultListChanged();
     this.startActiveVaultPoll();
+    this.startWidgetSnapshots();
     this.noticeFilesDir = (this.getUIContext().getHostContext() as common.UIAbilityContext).filesDir;
     if (!NoticeState.isSeen(this.noticeFilesDir, this.updateNoticeId)) {
       if (this.updateNoticeTimer !== -1) {
@@ -690,8 +877,11 @@ struct LocalWeb {
   }
 
   onPageHide() {
+    this.cancelBackGesture();
+    this.desktopWindowActive = false;
     this.pdfExport.cancel('PDF page was hidden');
     this.stopActiveVaultPoll();
+    this.flushWidgetSnapshots();
     this.srvEpoch++;
     this.localVisible = false;
     this.dismissAiPanel();
@@ -703,12 +893,18 @@ struct LocalWeb {
   }
 
   aboutToDisappear() {
+    this.cancelBackGesture();
+    this.stopCoverWatch();
+    if (ObsidianSession.appCtrl === this.webController) { ObsidianSession.appCtrl = null; }
     this.pdfExport.cancel('PDF page was closed');
     this.stopActiveVaultPoll();
+    this.stopWidgetSnapshots();
     this.srvEpoch++;
     this.dismissAiPanel();
     this.localVisible = false;
     this.pageAlive = false;
+    AppStorage.setOrCreate('obsidianPageAlive', false);
+    AppStorage.setOrCreate('obsidianVault', '');
     if (this.updateNoticeTimer !== -1) {
       clearTimeout(this.updateNoticeTimer);
       this.updateNoticeTimer = -1;
@@ -724,17 +920,71 @@ struct LocalWeb {
 
   // 重定向回调：把 obsidian://… 投递给主页面的 Obsidian（window.OBS_ACT），并收起弹窗
   // 「用 Vitreus 打开」：库已按请求加载，等 Obsidian 就绪后打开那篇笔记；请求只消费一次。
-  private deliverPendingOpen(): void {
-    const request = OpenMarkdown.parseRequest(AppStorage.get<string>('openRequest'));
+  // 桌面卡片（kind=current）也走这里：App 已在本页时由 openRequestTick 直接触发，不重载页面。
+  private openDocumentReady: boolean = false;
+  private deliveringOpen: string = '';
+
+  private async deliverPendingOpen(): Promise<void> {
+    if (!this.openDocumentReady) { return; }
+    const raw = AppStorage.get<string>('openRequest') ?? '';
+    if (raw === this.deliveringOpen) { return; }
+    const request = OpenMarkdown.parseRequest(raw);
     if (request === undefined || request.kind === 'server') { return; }
-    AppStorage.setOrCreate('openRequest', '');
-    this.webController.runJavaScript(OpenMarkdown.openScript(request.file));
+    try {
+      let vault = request.kind === 'local' ? request.vault : '';
+      if (request.kind === 'webdav') {
+        const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+        if (!VipService.isVip() || !WebDavSettings.runtimeMatches(context.filesDir, request.vault,
+          request.webDavFingerprint ?? '')) {
+          if (AppStorage.get<string>('openRequest') === raw) { AppStorage.setOrCreate('openRequest', ''); }
+          return;
+        }
+        vault = request.vault;
+      }
+      const script = OpenMarkdown.requestScript(request, VipService.isVip());
+      this.deliveringOpen = raw;
+      const guardedScript = `(() => {
+        if (location.origin !== 'http://127.0.0.1:6791') return false;
+        const expected = ${JSON.stringify(vault)};
+        if (expected && (window.__vaultConfig?.id !== expected || window.__currentVaultId !== expected)) return false;
+        ${script}
+        return true;
+      })()`;
+      const result = script === '' ? 'true' : await this.webController.runJavaScript(guardedScript);
+      if (result === 'true' && AppStorage.get<string>('openRequest') === raw) {
+        AppStorage.setOrCreate('openRequest', '');
+      }
+    } catch (e) {
+      console.info('[LocalWeb] open request delivery failed');
+    } finally {
+      if (this.deliveringOpen === raw) { this.deliveringOpen = ''; }
+    }
+  }
+
+  onOpenRequestTick(propName: string): void {
+    if (this.pageAlive) { this.deliverPendingOpen(); }
   }
 
   private deliverObsidianUri(url: string): void {
     console.info('[popup] deliver obsidian uri: ' + url.substring(0, 80));
     this.webController.runJavaScript(obsidianUriScript(url));
     this.popupShow = false;
+  }
+
+  private returnToModeSelect(): void {
+    AppStorage.setOrCreate('navBack', true);
+    // Reuse an existing home rather than replacing Web with a second home.
+    if (router.getStateByUrl('pages/ModeSelect').length > 0) {
+      router.back({ url: 'pages/ModeSelect' });
+    } else {
+      router.replaceUrl({ url: 'pages/ModeSelect' });
+    }
+    setTimeout(() => { AppStorage.setOrCreate('navBack', false); }, 600);
+  }
+
+  private cancelBackGesture(): void {
+    this.backProbe.cancel();
+    this.exitTime = 0;
   }
 
   onBackPress(): boolean {
@@ -747,6 +997,7 @@ struct LocalWeb {
     this.lastBackTime = now;
     // 网页弹窗在场：返回键先让弹窗内部后退，没有历史可退就收起弹窗（不能误触发下面的退出流程）
     if (this.popupShow) {
+      this.cancelBackGesture();
       try {
         if (this.popupCtrl.accessBackward()) {
           this.popupCtrl.backward();
@@ -758,30 +1009,22 @@ struct LocalWeb {
       }
       return true;
     }
-    // ★ 死页兜底（对齐 Index）：JS 探测回调 400ms 不来（Web 未就绪/回调异常）→
-    //   直接走退出流程。否则探测链路一断，侧划彻底无反应（issue 用户反馈场景）
-    let probeAnswered: boolean = false;
-    setTimeout(() => {
-      if (!probeAnswered) {
-        this.exitFlow();
-      }
-    }, 400);
-    // 有弹窗/面板 → Esc 关闭；主页无弹窗 → 双击退出
-    this.webController.runJavaScript(
-      "(function(){var p=document.getElementById('vt-srv-panel');if(p&&p.getAttribute('data-open')==='true'){window.__vtSrvClose&&window.__vtSrvClose();return '1';}var h=document.querySelector('.modal-container,.modal-bg,.modal,.suggestion-container,.suggestion,.menu,.prompt,.dropdown-menu,.notice');if(h){var o={key:'Escape',code:'Escape',keyCode:27,which:27,bubbles:true,cancelable:true};document.dispatchEvent(new KeyboardEvent('keydown',o));document.dispatchEvent(new KeyboardEvent('keyup',o));return '1';}return '0';})()",
-      (err: BusinessError, result: string) => {
-        probeAnswered = true;
-        if (err) {
-          console.error('[LocalWeb] probe error: ' + JSON.stringify(err));
-        }
-        // result 回传格式在不同版本不稳定（'0' / '"0"' / 0）——规范化后再判断
-        const ans = String(result ?? '').replace(/["']/g, '').trim();
-        console.info('[LocalWeb] probe ans=' + ans);
-        if (ans === '0') {
-          this.exitFlow();
-        }
-      }
-    );
+    if (this.loadingCover) {
+      this.returnToModeSelect();
+      return true;
+    }
+    this.backProbe.run((done: (handled: boolean) => void): void => {
+      this.webController.runJavaScript(
+        NOTE_BACK_SCRIPT,
+        (err: BusinessError, result: string): void => {
+          const answer = String(result ?? '').replace(/["']/g, '').trim();
+          done(!err && answer === '1');
+        });
+    }, (handled: boolean): void => {
+      if (!this.pageAlive) { return; }
+      if (handled) { this.exitTime = 0; }
+      else { this.exitFlow(); }
+    });
     return true;
   }
 
@@ -797,7 +1040,31 @@ struct LocalWeb {
     }
   }
 
-  build() {
+  @State private desktopWindowActive: boolean = true;
+  private desktopWindowReserve: number = 0;
+  private readonly desktopWindow: boolean = isDesktopWindowDevice();
+  private readonly edgeBridge: DesktopEdgeBridge = new DesktopEdgeBridge();
+  @State private webEdge: number = 0;
+  private readonly vaultWindowSupported: boolean = supportsVaultWindow();
+  private openingVaultWindow: boolean = false;
+
+  private async openVaultWindow(): Promise<void> {
+    if (!this.vaultWindowSupported || !this.pageAlive || !this.localVisible ||
+      !this.openDocumentReady || this.openingVaultWindow) { return; }
+    try {
+      if (!this.webController.getUrl().startsWith(VAULT_WINDOW_ORIGIN + '/')) { return; }
+      this.openingVaultWindow = true;
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      await startVaultWindow(context);
+    } catch (_) {
+      if (this.pageAlive) { this.getUIContext().getPromptAction().showToast({ message: '无法打开新窗口' }); }
+    } finally {
+      this.openingVaultWindow = false;
+    }
+  }
+
+  @Builder
+  webContent() {
     Stack({ alignContent: Alignment.TopStart }) {
       // Keep the renderer laid out; the opaque main Web covers it.
       Web({ src: 'about:blank', controller: this.pdfExport.controller })
@@ -815,10 +1082,18 @@ struct LocalWeb {
         Web({ src: this.url, controller: this.webController })
         .onControllerAttached(() => {
           this.webController.registerJavaScriptProxy(this.pdfExport, 'vtPdf', ['export']);
+          if (this.desktopWindow) {
+            this.edgeBridge.onEdge = (inside: boolean): void => {
+              const next = Math.abs(this.webEdge) + 1;
+              this.webEdge = inside ? next : -next;
+            };
+            this.webController.registerJavaScriptProxy(this.edgeBridge, DESKTOP_EDGE_PROXY, ['edge']);
+          }
+          this.startCoverWatch();
         })
         .backgroundColor('#141736')
         .javaScriptAccess(true)
-        .javaScriptProxy({ object: this.clipBridge, name: 'vtClip', methodList: ['read', 'reveal'], controller: this.webController })
+        .javaScriptProxy({ object: this.clipBridge, name: 'vtClip', methodList: LOCAL_NOTE_METHODS, controller: this.webController })
         .darkMode(WebDarkMode.Auto)
         .domStorageAccess(true)
         .imageAccess(true)
@@ -844,37 +1119,15 @@ struct LocalWeb {
           const pc: webview.WebviewController = new webview.WebviewController();
           event.handler.setWebController(pc);
           this.popupCtrl = pc;
-          this.popupHost = '';
           this.popupEpoch += 1;
           this.popupShow = true;
         })
         .geolocationAccess(true)
         .onGeolocationShow((event: OnGeolocationShowEvent) => {
-          // 网页请求定位 → 此刻才向用户索要系统位置权限，授权后再放行
-          if (event && event.geolocation) {
-            const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
-            ensurePermissions(ctx, LOCATION_PERMISSIONS).then((ok: boolean) => {
-              event.geolocation.invoke(event.origin, ok, false);
-            });
-          }
+          if (event && event.geolocation) { this.clipBridge.requestLocation(event); }
         })
         .onPermissionRequest((event: OnPermissionRequestEvent) => {
-          if (event) {
-            // 网页要用相机时才向用户索要系统相机权限；其余资源沿用原行为直接放行
-            const res: string[] = event.request.getAccessibleResource();
-            if (res.indexOf('TYPE_VIDEO_CAPTURE') >= 0) {
-              const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
-              ensurePermissions(ctx, ['ohos.permission.CAMERA']).then((ok: boolean) => {
-                if (ok) {
-                  event.request.grant(res);
-                } else {
-                  event.request.deny();
-                }
-              });
-            } else {
-              event.request.grant(res);
-            }
-          }
+          if (event) { this.clipBridge.requestMedia(event); }
         })
         .onConsole((e: OnConsoleEvent): boolean => {
           console.info('[web:' + e.message.getMessageLevel() + '] ' + e.message.getMessage());
@@ -883,37 +1136,66 @@ struct LocalWeb {
         .onErrorReceive((e: OnErrorReceiveEvent) => {
           const req: WebResourceRequest = e.request;
           if (req !== null && req !== undefined) {
+            // ArkWeb can report a failed main-frame navigation while the existing document
+            // is still rendering the vault manager. Let the readiness deadline decide.
             console.info('[web:net-err] ' + req.getRequestUrl() + ' → ' + e.error.getErrorInfo());
           }
         })
 
         .onPageBegin(() => {
+          this.cancelBackGesture();
+          this.openDocumentReady = false;
+          this.clipBridge.documentChanged();
           this.pdfExport.cancel('PDF document navigated');
           this.stopActiveVaultPoll();
         })
         .onPageEnd((event) => {
           this.startActiveVaultPoll();
+          this.startCoverPoll();
+          this.startWidgetSnapshots();
+          this.openDocumentReady = true;
+          this.onWebDavVaultListChanged();
+          if (this.desktopWindow) { this.safeRun(desktopWebChrome(this.desktopWindowReserve)); }
           this.deliverPendingOpen();
           this.dismissAiPanel(); // A new Web document must not inherit an in-flight pairing request.
-          this.startCoverPoll();
           this.injectObsidianInset();
-          // 剪贴板读取桥：ignis 垫片的 clipboard.readText 优先走它（vitreus://clip-read → ArkTS 读取 → __vtClipDone 回填）
-          this.webController.runJavaScript("(function(){if(window.__vtClipRead)return;var n=0,m={};var f=document.createElement('iframe');f.name='vtclipfrm';f.style.cssText='display:none!important';(document.body||document.documentElement).appendChild(f);window.__vtClipRead=function(){return new Promise(function(res){var id=++n;m[id]=res;if(window.vtClip&&typeof window.vtClip.read==='function'){window.vtClip.read(id);}else{var a=document.createElement('a');a.href='vitreus://clip-read?id='+id;a.target='vtclipfrm';(document.body||document.documentElement).appendChild(a);a.click();a.remove();}setTimeout(function(){if(m[id]){delete m[id];res('');}},20000);});};window.__vtClipDone=function(id,t){var r=m[id];if(r){delete m[id];r(t);}};})()");
-          // 用户反馈：网页内按钮触发的手机振动体验差——覆盖 navigator.vibrate 让页面
-          // 认为设备不支持振动（App 原生 Haptics.ets 不走此通道，不受影响）
-          this.webController.runJavaScript("(function(){if(window.__vtNoVibe)return;window.__vtNoVibe=1;var off=function(){return false;};try{if(typeof Navigator!=='undefined'&&Navigator.prototype)Object.defineProperty(Navigator.prototype,'vibrate',{value:off,writable:true,configurable:true});}catch(e){}try{navigator.vibrate=off;}catch(e){}})()");
-          // 注入伺服器面板（悬浮球第三按钮 ◉/○ 点击弹出：会话开关+地址复制+账密设置）
-          this.webController.runJavaScript(`(function(){if(window.__vtSrvP)return;window.__vtSrvP=1;var S=window.__vtSrvState||{known:false,busy:false,running:false,addr:'',user:'',tls:false,vip:false};var mask=null,panel=null,tab='srv',A=window.__vtAiState||{known:false,busy:false};var st=document.createElement('style');st.textContent='#vt-srv-panel:not([data-open="true"]),#vt-srv-panel:not([data-open="true"]) *{animation:none!important;transition:none!important}#vt-srv-panel{max-height:82vh;overflow-y:auto} .vtinput::placeholder{color:#767FBE!important}.vtinput{background:rgba(255,255,255,0.10)!important;border:1px solid rgba(255,255,255,0.25)!important;color:#F0F2FA!important}@keyframes vtbreath{0%,100%{opacity:1;box-shadow:0 0 8px 2px rgba(155,232,180,.55)}50%{opacity:.55;box-shadow:0 0 3px 1px rgba(155,232,180,.25)}}@keyframes vtin{from{opacity:0;transform:translate(-50%,-40%) scale(.78)}to{opacity:1;transform:translate(-50%,-50%) scale(1)}}#vt-srv-panel .vtswitch{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;box-sizing:border-box;margin-top:12px;padding:10px 12px;border-radius:12px;background:transparent!important;box-shadow:none!important;border:1px solid rgba(255,255,255,0.14);color:#E8EAF4!important;font-family:inherit;font-size:13px;font-weight:600;text-align:left;cursor:pointer;min-height:46px}.vtswitch:disabled{opacity:.42;cursor:default}.vtswitch:focus-visible{outline:2px solid #9BA8FF;outline-offset:3px}.vtswitch-track{position:relative;width:40px;height:24px;border-radius:12px;background:rgba(255,255,255,.22);flex:none}.vtswitch[aria-checked=true] .vtswitch-track{background:#5F6BD8}.vtswitch-knob{position:absolute;top:3px;left:3px;width:18px;height:18px;border-radius:50%;background:#fff;transition:transform .15s ease}.vtswitch[aria-checked=true] .vtswitch-knob{transform:translateX(16px)}.vtbtn{transition:transform .12s ease,filter .12s ease}.vtbtn:active{transform:scale(.965);filter:brightness(1.15)}';document.head.appendChild(st);function ensurePanel(){if(mask)return;mask=document.createElement('div');mask.id='vt-srv-mask';mask.style.cssText='position:fixed;left:0;top:0;right:0;bottom:0;background:rgba(8,10,26,0.62);z-index:2147483640;display:none;';panel=document.createElement('div');panel.id='vt-srv-panel';panel.style.cssText='position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);width:86vw;max-width:330px;background:rgba(34,38,82,0.42);-webkit-backdrop-filter:blur(26px) saturate(1.4);backdrop-filter:blur(26px) saturate(1.4);border:1px solid rgba(255,255,255,0.28);border-radius:20px;padding:22px 20px;z-index:2147483641;font-family:system-ui,-apple-system,sans-serif;box-shadow:0 18px 52px rgba(0,0,0,0.5),inset 0 1px 0 rgba(255,255,255,0.18);box-sizing:border-box;display:none;animation:vtin .3s cubic-bezier(.34,1.56,.64,1);';document.body.appendChild(mask);document.body.appendChild(panel);mask._vtcb=close;var frm=document.createElement('iframe');frm.name='vtfrm';frm.setAttribute('style','display:none!important;position:fixed;left:-9999px;top:-9999px;width:0;height:0;border:0;');document.body.appendChild(frm);}function send(act){var a=document.createElement('a');a.href='vitreus://'+act;a.target='vtfrm';document.body.appendChild(a);a.click();a.remove();}function close(notify){var wasOpen=!!(panel&&panel.getAttribute('data-open')==='true');if(mask)mask.style.display='none';if(panel){panel.style.display='none';panel.removeAttribute('data-open');}if(wasOpen&&notify!==false)send('ai-hide');}window.__vtSrvClose=function(){close(false);};function syncLamp(){var b=document.getElementById('vt-c');var on=!!(S.running||(A.known&&A.running));if(b){b.textContent=on?'◉':'○';b.style.color=on?'#9BE8B4':'#E8EAF4';}}window.__vtAiSync=function(){A=window.__vtAiState||{known:false,busy:false};syncLamp();if(mask&&mask.style.display==='block'&&tab==='ai')render();};window.__vtSrvPanel=function(){ensurePanel();send('vault-refresh');render();mask.style.display='block';panel.style.display='';panel.setAttribute('data-open','true');if(tab==='ai')send('ai-refresh');};window.__vtSrvSync=function(){S=window.__vtSrvState||S;syncLamp();if(mask&&mask.style.display==='block')render();};function h(txt,color,size,wt){var e=document.createElement('div');e.textContent=txt;e.style.cssText='color:'+(color||'#AAB4E8')+';font-size:'+(size||13)+'px;font-weight:'+(wt||'400')+';line-height:1.55;margin:2px 0;';return e;}function delegate(ev){var el=ev.target;while(el&&el!==document.body){if(el._vtcb){if(el._vtT&&Date.now()-el._vtT<400)return;el._vtT=Date.now();ev.stopPropagation();ev.preventDefault();el._vtcb();return;}el=el.parentNode;}}document.addEventListener('pointerdown',delegate,true);document.addEventListener('pointerdown',function(ev){var el=ev.target;while(el&&el!==document.body){if(el.className==='vtbtn'){el.style.transform='scale(.93)';el.style.filter='brightness(1.2)';setTimeout(function(){el.style.transform='';el.style.filter='';},320);break;}el=el.parentNode;}},true);document.addEventListener('touchstart',delegate,true);function btn(txt,bg,act,small){var e=document.createElement('a');e.href='vitreus://'+act;e.target='vtfrm';e.textContent=txt;e.className='vtbtn';e.style.cssText='display:flex;align-items:center;justify-content:center;width:100%;height:'+(small?38:46)+'px;border-radius:'+(small?11:13)+'px;font-size:'+(small?13:15)+'px;font-weight:600;color:#fff;background:'+bg+';margin-top:10px;cursor:pointer;font-family:inherit;text-decoration:none;box-shadow:0 6px 18px rgba(95,107,216,.28);';return e;}function switchRow(label,on,act,enabled,busy){var r=document.createElement('button');r.type='button';r.className='vtswitch';r.setAttribute('role','switch');r.setAttribute('aria-label',label);r.setAttribute('aria-checked',on?'true':'false');r.setAttribute('aria-busy',busy?'true':'false');r.disabled=!enabled||!!busy;r.setAttribute('aria-disabled',r.disabled?'true':'false');var l=document.createElement('span');l.textContent=label+(busy?' · 处理中…':'');var sw=document.createElement('span');sw.className='vtswitch-track';sw.setAttribute('aria-hidden','true');var kn=document.createElement('span');kn.className='vtswitch-knob';sw.appendChild(kn);r.appendChild(l);r.appendChild(sw);r.onclick=function(){if(!r.disabled)send(act);};return r;}function tlsRow(){return switchRow('加密连接（HTTPS）',!!S.tls,'srv-tls',S.known&&!S.busy,S.busy);}function aiButton(txt,act,enabled,small){var b=btn(txt,'linear-gradient(90deg,#7A88E8,#5F6BD8)',act,small);if(!enabled){b.removeAttribute('href');b.style.opacity='.42';b.style.pointerEvents='none';b.setAttribute('aria-disabled','true');}panel.appendChild(b);}function vaultPicker(kind){var v=window.__vtVaultState;var box=document.createElement('div');box.style.cssText='margin:12px 0;padding:10px 12px;border:1px solid rgba(255,255,255,.18);border-radius:12px;';box.appendChild(h('默认笔记库','#DCE2FF',12,'600'));if(!v||!v.data){box.appendChild(h(v?'笔记库读取失败':'正在读取笔记库…','#AAB4E8',12));if(v){var retry=document.createElement('button');retry.textContent='重试';retry.onclick=function(){retry.disabled=true;send('vault-refresh');};box.appendChild(retry);}return box;}var d=v.data;var sel=document.createElement('select');sel.style.cssText='width:100%;padding:8px;background:#303769;color:#EEF1FF;border:1px solid #6472AE;border-radius:8px;';sel.setAttribute('aria-label','默认笔记库');var follow=document.createElement('option');follow.value='';follow.textContent='跟随上次激活的库'+(d.activeVault?' · '+d.activeVault:'');sel.appendChild(follow);(d.availableVaults||[]).forEach(function(item){if(kind==='ai'&&(v.authorized||[]).indexOf(item.id)<0)return;var o=document.createElement('option');o.value=item.id;o.textContent=item.id+(item.remote?' · WebDAV':' · 本地');sel.appendChild(o);});var configured=kind==='ai'?d.aiDefaultVault:d.srvDefaultVault;if(configured&&!Array.prototype.some.call(sel.options,function(o){return o.value===configured;})){var unavailable=document.createElement('option');unavailable.value=configured;unavailable.textContent=configured+' · 不可用';unavailable.disabled=true;sel.appendChild(unavailable);}sel.value=configured;sel.disabled=!!v.busy;sel.onchange=function(){if(sel.disabled)return;sel.disabled=true;send('vault-set?kind='+kind+'&id='+encodeURIComponent(sel.value));};box.appendChild(sel);var resolved=kind==='ai'?d.aiResolvedVault:d.srvResolvedVault;box.appendChild(h(resolved?'当前默认：'+resolved:(kind==='ai'?'请先授权并激活一个可用笔记库':'尚无激活的笔记库'),'#AAB4E8',11));return box;}function renderAi(){panel.appendChild(vaultPicker('ai'));panel.appendChild(h(A.known?(A.running?'● AI 连接运行中':'○ AI 连接已关闭'):'状态待确认',A.known&&A.running?'#9BE8B4':'#AAB4E8',14,'600'));panel.appendChild(h('让同一局域网内的电脑 AI 通过 MCP 访问授权笔记。不含模型或额度。','#AAB4E8',12));panel.appendChild(h('已配对电脑：'+(A.known?A.pairedClients:'—'),'#AAB4E8',12));panel.appendChild(h(A.accessReady?'授权 '+A.vaultCount+' 个笔记库 · '+(A.allowWrite?'允许编辑':'只读访问'):'授权策略尚未确认，不能开启或配对。',A.allowWrite?'#FFD28A':'#AAB4E8',12));panel.appendChild(h('仅授权的笔记库可访问；编辑权限需在管理页明确开启。可在管理页调整范围、撤销已配对电脑。','#767FBE',11));if(A.message)panel.appendChild(h(A.message,'#FFD28A',12));if(!A.vip)aiButton('了解会员','ai-buy',!A.busy,true);panel.appendChild(switchRow('AI 连接',!!A.running,'ai-toggle',A.known&&(A.running||(A.vip&&A.accessReady)),A.busy));aiButton('生成并复制配对信息','ai-pair',!A.busy&&A.known&&A.running&&A.accessReady&&A.vip);aiButton('刷新状态','ai-refresh',!A.busy,true);aiButton('授权管理与安装指引 ↗','ai-manage',!A.busy,true);panel.appendChild(h('配对秘密只写入系统剪贴板，不显示在网页；仅粘贴到电脑配对终端，请勿发送给 AI 或公开分享。','#767FBE',11));}function render(){var _u=document.getElementById('vt-srv-u'),_p=document.getElementById('vt-srv-p'),_uv=_u?_u.value:'',_pv=_p?_p.value:'';panel.innerHTML='';var head=document.createElement('div');head.style.cssText='display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;padding-bottom:10px;border-bottom:1px solid rgba(122,136,232,0.16);';var tabs=document.createElement('div');tabs.style.cssText='display:flex;gap:6px;flex:1;';['srv','ai'].forEach(function(id){var t=h(id==='srv'?'伺服器模式':'AI 连接',tab===id?'#FFFFFF':'#AAB4E8',14,'700');t.style.cssText+='padding:7px 9px;border-radius:9px;cursor:pointer;background:'+(tab===id?'rgba(122,136,232,.30)':'transparent')+';';t._vtcb=function(){tab=id;render();send(id==='ai'?'ai-refresh':'ai-hide');};tabs.appendChild(t);});head.appendChild(tabs);var x=document.createElement('a');x.href='vitreus://srv-close';x.target='vtfrm';x.className='vtbtn';x.textContent='×';x.style.cssText='font-size:24px;color:#767FBE;cursor:pointer;padding:0 6px;line-height:1;text-decoration:none;';head.appendChild(x);panel.appendChild(head);if(tab==='ai'){renderAi();return;}panel.appendChild(vaultPicker('srv'));if(S.running){var dot=document.createElement('span');dot.style.cssText='display:inline-block;width:9px;height:9px;border-radius:50%;background:#9BE8B4;margin-right:7px;animation:vtbreath 1.8s ease-in-out infinite;vertical-align:1px;';var rl=h('',' #1F8A4C',13,'600');rl.insertBefore(dot,rl.firstChild);rl.style.cssText+='margin-top:12px;';panel.appendChild(rl);var addr=h(S.addr||'(获取地址中...)','#9BE8B4',18,'700');addr.style.cssText+='word-break:break-all;margin:12px 0 4px;letter-spacing:.5px;';panel.appendChild(addr);panel.appendChild(h(S.tls?'局域网设备浏览器输入上面地址访问；首次会提示证书不受信任，选择继续访问即可':'局域网设备浏览器输入上面地址即可访问','#767FBE',11));panel.appendChild(tlsRow());panel.appendChild(btn('复制地址','linear-gradient(90deg,#7A88E8,#5F6BD8)','srv-copy'));panel.appendChild(switchRow('伺服器',!!S.running,'srv-toggle',S.known,S.busy));}else if(S.vip){panel.appendChild(h('○ 已停止','#8F9BD8',13,'600'));if(S.user){panel.appendChild(h('账号：'+S.user+'（Digest 加密，密码不上线）','#767FBE',11));panel.appendChild(tlsRow());panel.appendChild(switchRow('伺服器',!!S.running,'srv-toggle',S.known,S.busy));}else{panel.appendChild(h('首次开启需设置访问账号密码','#8F9BD8',12));var iu=document.createElement('input');iu.id='vt-srv-u';iu.placeholder='账号';iu.className='vtinput';iu.style.cssText='width:100%;box-sizing:border-box;border-radius:12px;padding:11px 12px;font-size:14px;margin-top:10px;outline:none;';var ip=document.createElement('input');ip.className='vtinput';ip.id='vt-srv-p';ip.type='password';ip.placeholder='密码（至少4位）';ip.style.cssText=iu.style.cssText;iu.value=_uv;ip.value=_pv;panel.appendChild(iu);panel.appendChild(ip);panel.appendChild(tlsRow());panel.appendChild(switchRow('保存并开启伺服器',false,'srv-cred-form',S.known,S.busy));}}else{panel.appendChild(h('伺服器模式是 Vitreus 会员功能','#FFFFFF',14,'600'));panel.appendChild(h('熄屏在线，局域网设备浏览器直连。','#8F9BD8',12));panel.appendChild(btn('了解会员','linear-gradient(90deg,#7A88E8,#5F6BD8)','srv-buy'));}var ft=h('此处开关仅本次生效，不改变下次启动设置','#5A649E',10);ft.style.cssText+='margin-top:14px;padding-top:10px;border-top:1px solid rgba(122,136,232,0.12);';panel.appendChild(ft);}})();`);
+          this.safeRun(themeFolderScript(VAULT_WINDOW_ORIGIN, true));
+          this.safeRun(localClipboardScript(VAULT_WINDOW_ORIGIN, true));
+          this.safeRun(DISABLE_NOTE_VIBRATION);
+          // 注入服务器面板（悬浮球第三按钮 ◉/○ 点击弹出：会话开关+地址复制+账密设置）
+          this.webController.runJavaScript(`(function(){if(window.__vtSrvP)return;window.__vtSrvP=1;var S=window.__vtSrvState||{known:false,busy:false,running:false,addr:'',user:'',tls:false,vip:false};var mask=null,panel=null,tab='srv',A=window.__vtAiState||{known:false,busy:false};var st=document.createElement('style');st.textContent='#vt-srv-panel:not([data-open="true"]),#vt-srv-panel:not([data-open="true"]) *{animation:none!important;transition:none!important}#vt-srv-panel{max-height:82vh;overflow-y:auto} .vtinput::placeholder{color:#767FBE!important}.vtinput{background:rgba(255,255,255,0.10)!important;border:1px solid rgba(255,255,255,0.25)!important;color:#F0F2FA!important}@keyframes vtbreath{0%,100%{opacity:1;box-shadow:0 0 8px 2px rgba(155,232,180,.55)}50%{opacity:.55;box-shadow:0 0 3px 1px rgba(155,232,180,.25)}}@keyframes vtin{from{opacity:0;transform:translate(-50%,-40%) scale(.78)}to{opacity:1;transform:translate(-50%,-50%) scale(1)}}#vt-srv-panel .vtswitch{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;box-sizing:border-box;margin-top:12px;padding:10px 12px;border-radius:12px;background:transparent!important;box-shadow:none!important;border:1px solid rgba(255,255,255,0.14);color:#E8EAF4!important;font-family:inherit;font-size:13px;font-weight:600;text-align:left;cursor:pointer;min-height:46px}.vtswitch:disabled{opacity:.42;cursor:default}.vtswitch:focus-visible{outline:2px solid #9BA8FF;outline-offset:3px}.vtswitch-track{position:relative;width:40px;height:24px;border-radius:12px;background:rgba(255,255,255,.22);flex:none}.vtswitch[aria-checked=true] .vtswitch-track{background:#5F6BD8}.vtswitch-knob{position:absolute;top:3px;left:3px;width:18px;height:18px;border-radius:50%;background:#fff;transition:transform .15s ease}.vtswitch[aria-checked=true] .vtswitch-knob{transform:translateX(16px)}.vtbtn{transition:transform .12s ease,filter .12s ease}.vtbtn:active{transform:scale(.965);filter:brightness(1.15)}';document.head.appendChild(st);function ensurePanel(){if(mask)return;mask=document.createElement('div');mask.id='vt-srv-mask';mask.style.cssText='position:fixed;left:0;top:0;right:0;bottom:0;background:rgba(8,10,26,0.62);z-index:2147483640;display:none;';panel=document.createElement('div');panel.id='vt-srv-panel';panel.style.cssText='position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);width:86vw;max-width:330px;background:rgba(34,38,82,0.42);-webkit-backdrop-filter:blur(26px) saturate(1.4);backdrop-filter:blur(26px) saturate(1.4);border:1px solid rgba(255,255,255,0.28);border-radius:20px;padding:22px 20px;z-index:2147483641;font-family:system-ui,-apple-system,sans-serif;box-shadow:0 18px 52px rgba(0,0,0,0.5),inset 0 1px 0 rgba(255,255,255,0.18);box-sizing:border-box;display:none;animation:vtin .3s cubic-bezier(.34,1.56,.64,1);';document.body.appendChild(mask);document.body.appendChild(panel);mask._vtcb=close;var frm=document.createElement('iframe');frm.name='vtfrm';frm.setAttribute('style','display:none!important;position:fixed;left:-9999px;top:-9999px;width:0;height:0;border:0;');document.body.appendChild(frm);}function send(act){var a=document.createElement('a');a.href='vitreus://'+act;a.target='vtfrm';document.body.appendChild(a);a.click();a.remove();}function close(notify){var wasOpen=!!(panel&&panel.getAttribute('data-open')==='true');if(mask)mask.style.display='none';if(panel){panel.style.display='none';panel.removeAttribute('data-open');}if(wasOpen&&notify!==false)send('ai-hide');}window.__vtSrvClose=function(){close(false);};function syncLamp(){var b=document.getElementById('vt-c');var on=!!(S.running||(A.known&&A.running));if(b){b.textContent=on?'◉':'○';b.style.color=on?'#9BE8B4':'#E8EAF4';}}window.__vtAiSync=function(){A=window.__vtAiState||{known:false,busy:false};syncLamp();if(mask&&mask.style.display==='block'&&tab==='ai')render();};window.__vtSrvPanel=function(){ensurePanel();send('vault-refresh');panel.scrollTop=0;render();mask.style.display='block';panel.style.display='';panel.setAttribute('data-open','true');if(tab==='ai')send('ai-refresh');};window.__vtSrvSync=function(){S=window.__vtSrvState||S;syncLamp();if(mask&&mask.style.display==='block')render();};function h(txt,color,size,wt){var e=document.createElement('div');e.textContent=txt;e.style.cssText='color:'+(color||'#AAB4E8')+';font-size:'+(size||13)+'px;font-weight:'+(wt||'400')+';line-height:1.55;margin:2px 0;';return e;}function delegate(ev){var el=ev.target;while(el&&el!==document.body){if(el._vtcb){if(el._vtT&&Date.now()-el._vtT<400)return;el._vtT=Date.now();ev.stopPropagation();ev.preventDefault();el._vtcb();return;}el=el.parentNode;}}document.addEventListener('pointerdown',delegate,true);document.addEventListener('pointerdown',function(ev){var el=ev.target;while(el&&el!==document.body){if(el.className==='vtbtn'){el.style.transform='scale(.93)';el.style.filter='brightness(1.2)';setTimeout(function(){el.style.transform='';el.style.filter='';},320);break;}el=el.parentNode;}},true);document.addEventListener('touchstart',delegate,true);function btn(txt,bg,act,small){var e=document.createElement('a');e.href='vitreus://'+act;e.target='vtfrm';e.textContent=txt;e.className='vtbtn';e.style.cssText='display:flex;align-items:center;justify-content:center;width:100%;height:'+(small?38:46)+'px;border-radius:'+(small?11:13)+'px;font-size:'+(small?13:15)+'px;font-weight:600;color:#fff;background:'+bg+';margin-top:10px;cursor:pointer;font-family:inherit;text-decoration:none;box-shadow:0 6px 18px rgba(95,107,216,.28);';return e;}function switchRow(label,on,act,enabled,busy){var r=document.createElement('button');r.type='button';r.className='vtswitch';r.setAttribute('role','switch');r.setAttribute('aria-label',label);r.setAttribute('aria-checked',on?'true':'false');r.setAttribute('aria-busy',busy?'true':'false');r.disabled=!enabled||!!busy;r.setAttribute('aria-disabled',r.disabled?'true':'false');var l=document.createElement('span');l.textContent=label+(busy?' · 处理中…':'');var sw=document.createElement('span');sw.className='vtswitch-track';sw.setAttribute('aria-hidden','true');var kn=document.createElement('span');kn.className='vtswitch-knob';sw.appendChild(kn);r.appendChild(l);r.appendChild(sw);r.onclick=function(){if(!r.disabled)send(act);};return r;}function tlsRow(){return switchRow('内网加密（HTTPS）',!!S.tls,'srv-tls',S.known&&!S.busy,S.busy);}function aiButton(txt,act,enabled,small){var b=btn(txt,'linear-gradient(90deg,#7A88E8,#5F6BD8)',act,small);if(!enabled){b.removeAttribute('href');b.style.opacity='.42';b.style.pointerEvents='none';b.setAttribute('aria-disabled','true');}panel.appendChild(b);}function vaultPicker(kind){var v=window.__vtVaultState;var box=document.createElement('div');box.style.cssText='margin:12px 0;padding:10px 12px;border:1px solid rgba(255,255,255,.18);border-radius:12px;';box.appendChild(h('默认笔记库','#DCE2FF',12,'600'));if(!v||!v.data){box.appendChild(h(v?'笔记库读取失败':'正在读取笔记库…','#AAB4E8',12));if(v){var retry=document.createElement('button');retry.textContent='重试';retry.onclick=function(){retry.disabled=true;send('vault-refresh');};box.appendChild(retry);}return box;}var d=v.data;var sel=document.createElement('select');sel.style.cssText='width:100%;padding:8px;background:#303769;color:#EEF1FF;border:1px solid #6472AE;border-radius:8px;';sel.setAttribute('aria-label','默认笔记库');var follow=document.createElement('option');follow.value='';follow.textContent='跟随上次激活的库'+(d.activeVault?' · '+d.activeVault:'');sel.appendChild(follow);(d.availableVaults||[]).forEach(function(item){if(kind==='ai'&&(v.authorized||[]).indexOf(item.id)<0)return;var o=document.createElement('option');o.value=item.id;o.textContent=item.id+(item.remote?' · WebDAV':' · 本地');sel.appendChild(o);});var configured=kind==='ai'?d.aiDefaultVault:d.srvDefaultVault;if(configured&&!Array.prototype.some.call(sel.options,function(o){return o.value===configured;})){var unavailable=document.createElement('option');unavailable.value=configured;unavailable.textContent=configured+' · 不可用';unavailable.disabled=true;sel.appendChild(unavailable);}sel.value=configured;sel.disabled=!!v.busy;sel.onchange=function(){if(sel.disabled)return;sel.disabled=true;send('vault-set?kind='+kind+'&id='+encodeURIComponent(sel.value));};box.appendChild(sel);var resolved=kind==='ai'?d.aiResolvedVault:d.srvResolvedVault;box.appendChild(h(resolved?'当前默认：'+resolved:(kind==='ai'?'请先授权并激活一个可用笔记库':'尚无激活的笔记库'),'#AAB4E8',11));return box;}function renderAi(){panel.appendChild(vaultPicker('ai'));panel.appendChild(h(A.known?(A.running?'● AI 连接运行中':'○ AI 连接已关闭'):'状态待确认',A.known&&A.running?'#9BE8B4':'#AAB4E8',14,'600'));panel.appendChild(h('让同一局域网内的电脑 AI 通过 MCP 访问授权笔记。不含模型或额度。','#AAB4E8',12));panel.appendChild(h('已配对电脑：'+(A.known?A.pairedClients:'—'),'#AAB4E8',12));panel.appendChild(h(A.accessReady?'授权 '+A.vaultCount+' 个笔记库 · '+(A.allowWrite?'允许编辑':'只读访问'):'授权策略尚未确认，不能开启或配对。',A.allowWrite?'#FFD28A':'#AAB4E8',12));panel.appendChild(h('仅授权的笔记库可访问；编辑权限需在管理页明确开启。可在管理页调整范围、撤销已配对电脑。','#767FBE',11));if(A.message)panel.appendChild(h(A.message,'#FFD28A',12));if(!A.vip)aiButton('了解会员','ai-buy',!A.busy,true);panel.appendChild(switchRow('AI 连接',!!A.running,'ai-toggle',A.known&&(A.running||(A.vip&&A.accessReady)),A.busy));aiButton('生成并复制配对信息','ai-pair',!A.busy&&A.known&&A.running&&A.accessReady&&A.vip);aiButton('刷新状态','ai-refresh',!A.busy,true);aiButton('授权管理与安装指引 ↗','ai-manage',!A.busy,true);panel.appendChild(h('配对秘密只写入系统剪贴板，不显示在网页；仅粘贴到电脑配对终端，请勿发送给 AI 或公开分享。','#767FBE',11));}function render(){var _st=panel.scrollTop;var _u=document.getElementById('vt-srv-u'),_p=document.getElementById('vt-srv-p'),_uv=_u?_u.value:'',_pv=_p?_p.value:'';panel.innerHTML='';var head=document.createElement('div');head.style.cssText='display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;padding-bottom:10px;border-bottom:1px solid rgba(122,136,232,0.16);';var tabs=document.createElement('div');tabs.style.cssText='display:flex;gap:6px;flex:1;';['srv','ai'].forEach(function(id){var t=h(id==='srv'?'服务器模式':'AI 连接',tab===id?'#FFFFFF':'#AAB4E8',14,'700');t.style.cssText+='padding:7px 9px;border-radius:9px;cursor:pointer;background:'+(tab===id?'rgba(122,136,232,.30)':'transparent')+';';t._vtcb=function(){tab=id;panel.scrollTop=0;render();send(id==='ai'?'ai-refresh':'ai-hide');};tabs.appendChild(t);});head.appendChild(tabs);var x=document.createElement('a');x.href='vitreus://srv-close';x.target='vtfrm';x.className='vtbtn';x.textContent='×';x.style.cssText='font-size:24px;color:#767FBE;cursor:pointer;padding:0 6px;line-height:1;text-decoration:none;';head.appendChild(x);panel.appendChild(head);if(tab==='ai'){renderAi();panel.scrollTop=_st;return;}panel.appendChild(vaultPicker('srv'));if(S.running){var dot=document.createElement('span');dot.style.cssText='display:inline-block;width:9px;height:9px;border-radius:50%;background:#9BE8B4;margin-right:7px;animation:vtbreath 1.8s ease-in-out infinite;vertical-align:1px;';var rl=h('运行中','#9BE8B4',13,'600');rl.insertBefore(dot,rl.firstChild);rl.style.cssText+='margin-top:12px;';panel.appendChild(rl);var addr=h(S.addr||'(获取地址中...)','#9BE8B4',18,'700');addr.style.cssText+='word-break:break-all;margin:12px 0 4px;letter-spacing:.5px;';panel.appendChild(addr);panel.appendChild(h(S.tls?'局域网设备浏览器输入上面地址访问；首次会提示证书不受信任，选择继续访问即可':'局域网设备浏览器输入上面地址即可访问','#767FBE',11));panel.appendChild(tlsRow());panel.appendChild(btn('复制地址','linear-gradient(90deg,#7A88E8,#5F6BD8)','srv-copy'));panel.appendChild(switchRow('服务器',!!S.running,'srv-toggle',S.known,S.busy));}else if(S.vip){panel.appendChild(h('○ 已停止','#8F9BD8',13,'600'));if(S.user){panel.appendChild(h('账号：'+S.user+'（Digest 加密，密码不上线）','#767FBE',11));panel.appendChild(tlsRow());panel.appendChild(switchRow('服务器',!!S.running,'srv-toggle',S.known,S.busy));}else{panel.appendChild(h('首次开启需设置访问账号密码','#8F9BD8',12));var iu=document.createElement('input');iu.id='vt-srv-u';iu.placeholder='账号';iu.className='vtinput';iu.style.cssText='width:100%;box-sizing:border-box;border-radius:12px;padding:11px 12px;font-size:14px;margin-top:10px;outline:none;';var ip=document.createElement('input');ip.className='vtinput';ip.id='vt-srv-p';ip.type='password';ip.placeholder='密码（至少4位）';ip.style.cssText=iu.style.cssText;iu.value=_uv;ip.value=_pv;panel.appendChild(iu);panel.appendChild(ip);panel.appendChild(tlsRow());panel.appendChild(switchRow('保存并开启服务器',false,'srv-cred-form',S.known,S.busy));}}else{panel.appendChild(h('服务器模式是 Vitreus 会员功能','#FFFFFF',14,'600'));panel.appendChild(h('熄屏在线，局域网设备浏览器直连。','#8F9BD8',12));panel.appendChild(btn('了解会员','linear-gradient(90deg,#7A88E8,#5F6BD8)','srv-buy'));}
+            var pubReady = S.known && S.running && !!S.pubKnown;
+            var pubOn = pubReady && !!S.pubEnabled;
+            panel.appendChild(switchRow('公网访问', pubOn, pubOn ? 'pub-off' : 'pub-on', pubReady && (pubOn || !!S.vip), S.busy));
+            if (pubOn) {
+              var pu = h(S.pubUrl || '正在连接公网…', '#9BE8B4', 14, '700');
+              pu.style.cssText += 'word-break:break-all;margin:10px 0 2px;';
+              panel.appendChild(pu);
+              panel.appendChild(h('外网设备用浏览器打开，使用同一账号密码登录；关闭后地址失效', '#767FBE', 11));
+              if (S.pubUrl) panel.appendChild(btn('复制公网地址', 'linear-gradient(90deg,#7A88E8,#5F6BD8)', 'pub-copy', true));
+            } else if (S.known && !S.vip) {
+              panel.appendChild(h('公网访问是会员功能', '#767FBE', 11));
+            } else if (S.known && !S.running) {
+              panel.appendChild(h('开启上方服务器后，可通过 HTTPS 链接从外网访问笔记。', '#767FBE', 11));
+            }
+            var ft=h('此处开关仅本次生效，不改变下次启动设置','#5A649E',10);ft.style.cssText+='margin-top:14px;padding-top:10px;border-top:1px solid rgba(122,136,232,0.12);';panel.appendChild(ft);panel.scrollTop=_st;}})();`);
           // 初始状态回推（面板/按钮图标就位后）
           setTimeout(() => { this.pushSrvState(); }, 600);
-          // 注入悬浮球：‹ 左箭头（与返回键统一），点击回模式选择（vitreus://switch → ModeSelect）
-          this.webController.runJavaScript(`(function(){if(window.__vtInited)return;window.__vtInited=1;var S={drag:false,moved:false,sx:0,sy:0,t0:0,hidden:false,atRight:true,autoSnap:0};var W=148;var fst=document.createElement('style');fst.textContent='@keyframes vtfabB{0%,100%{box-shadow:0 0 12px 3px rgba(155,232,180,.55),0 2px 8px rgba(0,0,0,.3)}50%{box-shadow:0 0 4px 1px rgba(155,232,180,.15),0 2px 8px rgba(0,0,0,.3)}}';document.head.appendChild(fst);function init(){if(!document.body||document.getElementById('vt-bar'))return;var bar=document.createElement('div');bar.id='vt-bar';bar.style.cssText='position:fixed;display:flex;gap:8px;white-space:nowrap;flex-wrap:nowrap;max-width:none;z-index:2147483647;user-select:none;-webkit-user-select:none;touch-action:none;transition:left .3s,opacity .3s,top .3s;';var a=document.createElement('div');a.id='vt-a';a.textContent='\u2039 Vitreus';a.style.cssText='white-space:nowrap;height:40px;line-height:40px;padding:0 18px;border-radius:20px;background:rgba(108,113,133,0.6);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);border:1px solid rgba(255,255,255,0.16);color:#E8EAF4;font-size:15px;font-weight:600;text-align:center;box-shadow:0 2px 8px rgba(0,0,0,0.3);cursor:pointer;';var b=document.createElement('div');b.id='vt-b';b.innerHTML='<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#E8EAF4" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>';b.style.cssText='width:44px;min-width:44px;flex-shrink:0;height:44px;box-sizing:border-box;display:flex;align-items:center;justify-content:center;border-radius:14px;background:rgba(108,113,133,0.6);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);border:1px solid rgba(255,255,255,0.16);color:#E8EAF4;font-size:21px;text-align:center;box-shadow:0 2px 8px rgba(0,0,0,0.3);cursor:pointer;';bar.appendChild(a);bar.appendChild(b);var sv=document.createElement('div');sv.id='vt-c';var svOn=!!((window.__vtSrvState&&window.__vtSrvState.running)||(window.__vtAiState&&window.__vtAiState.known&&window.__vtAiState.running));sv.textContent=svOn?'\u25C9':'\u25CB';sv.style.cssText='width:40px;height:40px;line-height:40px;border-radius:14px;background:rgba(108,113,133,0.6);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);border:1px solid rgba(255,255,255,0.16);color:'+(svOn?'#9BE8B4':'#E8EAF4')+';font-size:18px;text-align:center;box-shadow:0 2px 8px rgba(0,0,0,0.3);cursor:pointer;';bar.appendChild(sv);document.body.appendChild(bar);W=bar.offsetWidth||148;bar.style.width=W+'px';bar.style.left=(window.innerWidth-W-8)+'px';bar.style.top=(window.innerHeight/2-22)+'px';S={drag:false,moved:false,sx:0,sy:0,t0:0,hidden:false,atRight:true,autoSnap:0};function pt(e){if(e.touches&&e.touches[0])return{x:e.touches[0].clientX,y:e.touches[0].clientY};if(e.changedTouches&&e.changedTouches[0])return{x:e.changedTouches[0].clientX,y:e.changedTouches[0].clientY};return{x:e.clientX,y:e.clientY};}function snap(){clearTimeout(S.autoSnap);S.hidden=true;var cur=parseFloat(bar.style.left)||0;var cx=cur+W/2;if(cx<window.innerWidth/2){S.atRight=false;bar.style.left=(-W+14)+'px';}else{S.atRight=true;bar.style.left=(window.innerWidth-14)+'px';}bar.style.opacity='0.5';}function expand(){clearTimeout(S.autoSnap);S.hidden=false;bar.style.left=S.atRight?(window.innerWidth-W-8)+'px':'8px';bar.style.opacity='1';S.autoSnap=setTimeout(function(){if(!S.drag)snap();},2600);}function down(e){clearTimeout(S.autoSnap);var hit=e.target&&e.target.closest?e.target.closest('#vt-a,#vt-b,#vt-c'):null;S.action=hit?hit.id:'';S.drag=true;S.moved=false;var p=pt(e);S.sx=p.x;S.sy=p.y;S.t0=Date.now();var r=bar.getBoundingClientRect();bar._vx=r.left;bar._vy=r.top;bar.style.transition='none';bar.style.left=r.left+'px';bar.style.top=r.top+'px';e.preventDefault();}function move(e){if(!S.drag)return;var p=pt(e);var dx=p.x-S.sx,dy=p.y-S.sy;if(Math.abs(dx)>4||Math.abs(dy)>4)S.moved=true;var nx=Math.max(-W+14,Math.min(window.innerWidth-14,bar._vx+dx));var ny=Math.max(0,Math.min(window.innerHeight-44,bar._vy+dy));bar.style.left=nx+'px';bar.style.top=ny+'px';e.preventDefault();}function up(e){if(!S.drag)return;S.drag=false;bar.style.transition='left .3s,opacity .3s,top .3s';if(!S.moved&&Date.now()-S.t0<400){if(S.hidden){expand();}else{var t=S.action;if(t==='vt-b'){location.reload();}else if(t==='vt-c'){if(window.__vtSrvPanel)window.__vtSrvPanel();}else if(t==='vt-a'){window.location.href='vitreus://switch';}}}else{snap();}}bar.addEventListener('mousedown',down);bar.addEventListener('touchstart',down,{passive:false});window.addEventListener('mousemove',move);window.addEventListener('touchmove',move,{passive:false});window.addEventListener('mouseup',up);window.addEventListener('touchend',up);setTimeout(function(){snap();},2000);}init();function onResize(){var el=document.getElementById('vt-bar');if(!el)return;var w=window.innerWidth,h=window.innerHeight;var l=parseFloat(el.style.left)||0,t=parseFloat(el.style.top)||60;var op=parseFloat(el.style.opacity)||1;if(op<0.6){if(S.atRight){el.style.left=(w-14)+'px';}else{el.style.left=(-W+14)+'px';}}else{el.style.left=Math.max(-W+14,Math.min(w-W-4,l))+'px';}el.style.top=Math.max(0,Math.min(h-44,t))+'px';}window.addEventListener('resize',onResize);window.__vtGuard=window.__vtGuard||setInterval(function(){var g=document.getElementById('vt-bar');if(!g){init();return;}var w=window.innerWidth,h=window.innerHeight;var l=parseFloat(g.style.left)||0,t=parseFloat(g.style.top)||60;if(l>w-10||l<-W+4||t>h-10||t<-5){onResize();}},10000);})();`);
+          const windowLabel = this.vaultWindowSupported ? vaultWindowLabel() : '';
+          this.webController.runJavaScript(floatingToolbarScript(true, windowLabel,
+            windowLabel !== '' ? NEW_VAULT_WINDOW_URI : '', VAULT_WINDOW_ORIGIN));
         })
         .onLoadIntercept((event) => {
           const url = event.data.getRequestUrl();
+          if (url === NEW_VAULT_WINDOW_URI || url === NEW_VAULT_WINDOW_URI + '/') {
+            if (event.data.isMainFrame()) { this.openVaultWindow(); }
+            return true;
+          }
           if (url.startsWith('vitreus://')) {
             if (url.startsWith('vitreus://vault-refresh')) {
+              // Sent whenever the panel opens: refresh the server and public state too.
               this.refreshVaultPanel();
+              this.pushSrvState();
             } else if (url.startsWith('vitreus://vault-set?')) {
               const args = url.split('?')[1] ?? '';
               const parts = args.split('&');
@@ -940,16 +1222,9 @@ struct LocalWeb {
               }
             } else if (url.includes('clip-read')) {
               // 笔记脚本读剪贴板（navigator.clipboard.readText）：此刻才申请 READ_PASTEBOARD 再读
-              this.readClipboardForWeb(parseInt(url.split('id=')[1] ?? '0'));
+              this.clipBridge.readForDocument(parseInt(url.split('id=')[1] ?? '0'));
             } else if (url.includes('switch')) {
-              AppStorage.setOrCreate('navBack', true);
-              // Reuse an existing home rather than replacing Web with a second home.
-              if (router.getStateByUrl('pages/ModeSelect').length > 0) {
-                router.back({ url: 'pages/ModeSelect' });
-              } else {
-                router.replaceUrl({ url: 'pages/ModeSelect' });
-              }
-              setTimeout(() => { AppStorage.setOrCreate('navBack', false); }, 600);
+              this.returnToModeSelect();
             } else if (url.includes('srv-close')) {
               // 面板关闭（× 按钮导航链路——零网页事件依赖）
               this.webController.runJavaScript('window.__vtSrvClose&&window.__vtSrvClose();');
@@ -961,7 +1236,7 @@ struct LocalWeb {
                   this.getUIContext().getPromptAction().showToast({ message: '已复制访问地址', duration: 2000 });
                 });
               } else {
-                this.getUIContext().getPromptAction().showToast({ message: '伺服器未开启', duration: 1800 });
+                this.getUIContext().getPromptAction().showToast({ message: '服务器未开启', duration: 1800 });
               }
             } else if (url.includes('srv-cred-form')) {
               if (this.srvBusy) { return true; }
@@ -1003,6 +1278,16 @@ struct LocalWeb {
                 this.pendingCredPass = p;
                 this.srvSafetyShow = true;
               }
+            } else if (url === 'vitreus://pub-on' || url === 'vitreus://pub-on/' ||
+              url === 'vitreus://pub-off' || url === 'vitreus://pub-off/') {
+              this.pubAction(url.includes('pub-on'));
+            } else if (url === 'vitreus://pub-copy' || url === 'vitreus://pub-copy/') {
+              if (this.lastPubUrl !== '') {
+                const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, this.lastPubUrl);
+                pasteboard.getSystemPasteboard().setData(data).then(() => {
+                  this.getUIContext().getPromptAction().showToast({ message: '已复制公网访问地址', duration: 2000 });
+                });
+              }
             } else if (url.includes('srv-toggle')) {
               this.srvAction('toggle');
             } else if (url.includes('srv-tls')) {
@@ -1029,8 +1314,14 @@ struct LocalWeb {
 
       if (this.loadingCover) {
         Column({ space: 16 }) {
-          LoadingProgress().width(40).height(40).color('#7A88E8')
-          Text('正在载入 Obsidian…').fontSize(13).fontColor('#8F9BD8')
+          if (this.coverFailed) {
+            Text('无法载入 Obsidian').fontSize(16).fontColor('#E8EAF4')
+            Button('重试').onClick(() => { this.retryCover(); })
+          } else {
+            LoadingProgress().width(40).height(40).color('#7A88E8')
+            Text('正在载入 Obsidian…').fontSize(13).fontColor('#8F9BD8')
+          }
+          Button('返回模式选择').onClick(() => { this.returnToModeSelect(); })
         }
         .width('100%')
         .height('100%')
@@ -1053,74 +1344,34 @@ struct LocalWeb {
         }
       })
 
-      // ── 网页弹窗层：window.open / OAuth 登录窗落点（issue#3 Custom Frames）──
-      // 底部半屏面板（WebPopupSheet）：从下方滑入、不盖住 Obsidian，✕ / 下拉关闭。
-      // epoch 作 ForEach key：弹窗里再弹窗时强制重建 Web 组件绑定新 controller
-      WebPopupSheet({
-        show: this.popupShow,
-        host: this.popupHost,
-        onClose: () => { this.popupShow = false; }
-      }) {
-        ForEach([this.popupEpoch], (ep: number) => {
-          Web({ src: 'about:blank', controller: this.popupCtrl })
-            .javaScriptAccess(true)
-            .darkMode(WebDarkMode.Auto)
-            .domStorageAccess(true)
-            .imageAccess(true)
-            .mediaPlayGestureAccess(true)
-            .multiWindowAccess(true)
-            .allowWindowOpenMethod(true)
-            .zoomAccess(false) // 同上：弹窗内同样禁缩放
-            .onWindowNew((event: OnWindowNewEvent) => {
-              console.info('[popup] onWindowNew chained: ' + event.targetUrl);
-              if (event.targetUrl.toLowerCase().startsWith('vitreus:')) {
-                event.handler.setWebController(null);
-                return;
-              }
-              if (isObsidianUri(event.targetUrl)) {
-                // 登录流程以 obsidian:// 回调收尾：不开新窗，直接投递给 Obsidian 并收起弹窗
-                event.handler.setWebController(null);
-                this.deliverObsidianUri(event.targetUrl);
-                return;
-              }
-              // 链式弹窗：同一层替换（popupEpoch 变化触发 ForEach 重建）
-              const npc: webview.WebviewController = new webview.WebviewController();
-              event.handler.setWebController(npc);
-              this.popupCtrl = npc;
-              this.popupHost = '';
-              this.popupEpoch += 1;
-            })
-            .onLoadIntercept((event) => {
-              // 重定向回调：弹窗里的页面跳到 obsidian://（OAuth 回调 / 插件协议处理）→ 投递给 Obsidian
-              const url = event.data.getRequestUrl();
-              if (isObsidianUri(url)) {
-                this.deliverObsidianUri(url);
-                return true;
-              }
-              return false;
-            })
-            .onPageEnd(() => {
-              try {
-                const u: string = this.popupCtrl.getUrl();
-                let host: string = u;
-                if (host.indexOf('//') >= 0) {
-                  const rest: string = host.substring(host.indexOf('//') + 2);
-                  host = rest.split('/')[0];
-                }
-                this.popupHost = host;
-              } catch (err) {
-                console.info('[popup] getUrl fail: ' + JSON.stringify(err));
-              }
-            })
-            .onWindowExit(() => {
-              // 页面 window.close()——OAuth 完成的标准收尾
-              this.popupShow = false;
-            })
-            .onAppear(() => {
-              console.info('[popup] overlay web mounted');
-            })
-            .layoutWeight(1)
-        }, (ep: number) => 'pop' + ep.toString())
+      LocalNotePopup({
+        popupShow: this.popupShow,
+        popupEpoch: this.popupEpoch,
+        getController: () => this.popupCtrl,
+        isCurrent: (epoch: number) => this.popupShow && epoch === this.popupEpoch,
+        replaceController: (ctrl: webview.WebviewController) => {
+          this.popupCtrl = ctrl;
+          this.popupEpoch += 1;
+        },
+        closePopup: () => { this.popupShow = false; },
+        deliverObsidianUri: (uri: string) => { this.deliverObsidianUri(uri); }
+      })
+    }
+    .width('100%').height('100%')
+  }
+
+  build() {
+    Stack({ alignContent: Alignment.TopEnd }) {
+      this.webContent()
+      if (this.desktopWindow) {
+        DesktopWindowBar({
+          active: this.desktopWindowActive,
+          webEdge: this.webEdge,
+          onReserveChange: (width: number): void => {
+            this.desktopWindowReserve = width;
+            if (this.openDocumentReady) { this.safeRun(desktopWebChrome(width)); }
+          }
+        })
       }
     }
     .width('100%')
@@ -1137,8 +1388,10 @@ struct LocalWeb {
       .translate({ x: 320 })
     PageTransitionEnter({ type: RouteType.Pop, duration: 200, curve: Curve.EaseOut })
       .translate({ x: -36 })
-    PageTransitionExit({ type: RouteType.Push, duration: 160, curve: Curve.EaseIn })
-      .translate({ x: -110 })
+    // 卡片小窗压上来时（MiniWindow.enter）：本页立即消失，不做左滑（窗口已变透明，滑动会露出 App 画面）
+    PageTransitionExit({ type: RouteType.Push, duration: this.miniEntering ? 0 : 160, curve: Curve.EaseIn })
+      .translate({ x: this.miniEntering ? 0 : -110 })
+      .opacity(this.miniEntering ? 0 : 1)
     PageTransitionExit({ type: RouteType.Pop, duration: 160, curve: Curve.EaseIn })
       .translate({ x: 320 })
   }

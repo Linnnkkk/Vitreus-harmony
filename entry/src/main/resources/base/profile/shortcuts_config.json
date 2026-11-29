@@ -1,0 +1,17 @@
+{
+  "shortcuts": [
+    {
+      "shortcutId": "newVaultWindow",
+      "visible": false,
+      "label": "$string:new_vault_window",
+      "icon": "$media:shortcut_windows",
+      "wants": [
+        {
+          "bundleName": "com.vitreus.app",
+          "moduleName": "entry",
+          "abilityName": "VaultWindowAbility"
+        }
+      ]
+    }
+  ]
+}

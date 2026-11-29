@@ -155,7 +155,7 @@ export struct ServiceVaultPicker {
       Button({ type: ButtonType.Normal, stateEffect: false }) {
         Row({ space: 8 }) {
           Column({ space: 5 }) {
-            Text(this.kind === 'ai' ? 'AI 默认笔记库' : '伺服器默认笔记库')
+            Text(this.kind === 'ai' ? 'AI 默认笔记库' : '服务器默认笔记库')
               .fontSize(16).fontWeight(FontWeight.Medium).fontColor('#F0F3FF').width('100%')
             Text(this.summary()).fontSize(12).lineHeight(18).fontColor('#AEB8DF').width('100%')
           }.layoutWeight(1).alignItems(HorizontalAlign.Start)

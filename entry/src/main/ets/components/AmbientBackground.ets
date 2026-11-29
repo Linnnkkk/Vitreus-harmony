@@ -368,8 +368,8 @@ export struct MatrixRainBackground {
   }
 }
 
-// ── 信号波纹（伺服器页专属）：同心圆从底部中心缓慢扩散淡出 ──
-// 语义呼应"伺服器对外广播"；绿青低饱和呼应在线色。Canvas 30fps，离页自停。
+// ── 信号波纹（服务器页专属）：同心圆从底部中心缓慢扩散淡出 ──
+// 语义呼应"服务器对外广播"；绿青低饱和呼应在线色。Canvas 30fps，离页自停。
 @Component
 export struct SignalRippleBackground {
   @Prop @Watch('onVis') visible: boolean = true;

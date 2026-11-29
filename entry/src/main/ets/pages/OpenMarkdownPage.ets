@@ -1,9 +1,10 @@
+import { MiniWeb } from '../common/MiniWeb';
 import { Want } from '@kit.AbilityKit';
 import common from '@ohos.app.ability.common';
 import { QuickCapture, VaultEntry } from '../common/QuickCapture';
 import { OpenMarkdown, IncomingFile, OpenRequest } from '../common/OpenMarkdown';
-import { RemoteVault } from '../common/RemoteCapture';
-import { RemoteCaptureService } from '../common/RemoteCaptureService';
+import { WebDavSettings } from '../common/WebDavSettings';
+import { MarkdownRemoteTarget, RemoteCaptureService } from '../common/RemoteCaptureService';
 import { GlassCard } from '../components/GlassCard';
 import { Theme } from '../common/Theme';
 import { hapticLight } from '../common/Haptics';
@@ -17,8 +18,9 @@ class VaultTarget {
   tag: string = '';
   kind: string = 'local';
   vault: string = '';
+  webDavFingerprint: string = '';
   path: string = '';
-  remote: RemoteVault | undefined = undefined;
+  remote: MarkdownRemoteTarget | undefined = undefined;
 }
 
 @Entry
@@ -35,11 +37,17 @@ struct OpenMarkdownPage {
   @StorageLink('openIncomingTick') @Watch('onIncoming') private tick: number = 0;
   private consumedTick: number = 0;
   private incoming: IncomingFile | undefined = undefined;
+  @State private savedFileName: string = '';
+  private savedRequest: OpenRequest | undefined = undefined;
   private runSeq: number = 0;
   private busy: boolean = false;
 
   aboutToAppear(): void {
     this.onIncoming('');
+  }
+
+  aboutToDisappear(): void {
+    this.runSeq++;
   }
 
   onIncoming(propName: string): void {
@@ -58,10 +66,14 @@ struct OpenMarkdownPage {
     this.targets = [];
     this.selectedKey = '';
     this.incoming = undefined;
+    this.savedRequest = undefined;
+    this.savedFileName = '';
+    let pdfOnlyLocal = false;
     try {
       const file = OpenMarkdown.readIncoming(uri);
       if (seq !== this.runSeq) { return; }
       this.incoming = file;
+      pdfOnlyLocal = file.pdf;
       this.fileName = file.name;
       this.emptyText = '请先打开 Vitreus 新建一个笔记库，再用它打开文件。';
     } catch (e) {
@@ -73,6 +85,7 @@ struct OpenMarkdownPage {
     const found: VaultTarget[] = [];
     try {
       await QuickCapture.resolveVaultAsync(context);
+      if (seq !== this.runSeq) { return; }
       const root = QuickCapture.currentRoot(context);
       for (const v of QuickCapture.listVaults(context)) {
         // 主界面只能打开 Vitreus 库根目录下的库
@@ -89,19 +102,25 @@ struct OpenMarkdownPage {
     } catch (e) {
       // 本地库读取失败不影响远程库；两边都没有时再统一提示
     }
+    if (seq !== this.runSeq) { return; }
     let remoteError = '';
     // PDF 是二进制文件，远程库的上传接口只收文本，所以目前只能放进本地库。
-    const pdfOnlyLocal = this.incoming !== undefined && this.incoming.pdf;
     if (pdfOnlyLocal) { this.hint = '正在读取本地笔记库…'; }
     try {
-      for (const v of pdfOnlyLocal ? [] : await RemoteCaptureService.list(context)) {
+      for (const v of pdfOnlyLocal ? [] : await RemoteCaptureService.listMarkdownTargets(context)) {
         const item = new VaultTarget();
         item.key = 'remote:' + v.id;
         item.label = v.name;
         const isDav = v.id.startsWith('webdav:');
         item.tag = isDav ? 'WebDAV' : '服务器';
         item.kind = isDav ? 'webdav' : 'server';
-        item.vault = isDav ? '' : v.id;
+        if (isDav) {
+          item.vault = v.webDavVault ?? '';
+          item.webDavFingerprint = v.webDavFingerprint ?? '';
+          if (!WebDavSettings.matches(context.filesDir, item.vault, item.webDavFingerprint)) { continue; }
+        } else {
+          item.vault = v.id;
+        }
         item.remote = v;
         found.push(item);
       }
@@ -145,37 +164,73 @@ struct OpenMarkdownPage {
       if (target.kind === 'local') {
         name = file.pdf ? OpenMarkdown.copyPdfToLocalVault(target.path, file) : OpenMarkdown.saveToLocalVault(target.path, file);
       } else if (target.remote !== undefined) {
+        if (target.kind === 'webdav' && !WebDavSettings.matches(context.filesDir, target.vault, target.webDavFingerprint)) {
+          throw new Error(WebDavSettings.REBIND_MESSAGE);
+        }
         name = await RemoteCaptureService.uploadMarkdown(context, target.remote, file.name, file.bytes);
       }
       if (seq !== this.runSeq) { return; }
       const request: OpenRequest = { kind: target.kind, vault: target.vault, file: name, at: Date.now() };
-      this.hint = '正在打开…';
-      await this.openInApp(context, request);
+      if (target.kind === 'webdav') { request.webDavFingerprint = target.webDavFingerprint; }
+      if (target.kind === 'server') { request.serverUrl = target.remote?.serverUrl ?? ''; }
+      this.savedRequest = request;
+      this.savedFileName = name;
+      await this.openSaved(context, request, seq);
     } catch (e) {
       if (seq === this.runSeq) { this.fail((e as Error).message || '保存失败，请重试'); }
     } finally {
-      this.busy = false;
+      if (seq === this.runSeq) { this.busy = false; }
     }
   }
 
-  private async openInApp(context: common.UIAbilityContext, request: OpenRequest): Promise<void> {
+  private async retryOpen(): Promise<void> {
+    const request = this.savedRequest;
+    if (this.busy || request === undefined) { return; }
+    const seq = this.runSeq;
+    this.busy = true;
+    try {
+      await this.openSaved(getContext(this) as common.UIAbilityContext, request, seq);
+    } finally {
+      if (seq === this.runSeq) { this.busy = false; }
+    }
+  }
+
+  private async openSaved(context: common.UIAbilityContext, request: OpenRequest, seq: number): Promise<void> {
+    this.phase = 'working';
+    this.hint = '正在打开…';
+    if (request.kind === 'webdav' && !WebDavSettings.matches(context.filesDir, request.vault,
+      request.webDavFingerprint ?? '')) {
+      this.fail('已保存「' + request.file + '」。WebDAV 连接已变更，请在原笔记库打开。');
+      return;
+    }
+    if (request.kind === 'server' && (!request.serverUrl || request.serverUrl !== RemoteCaptureService.markdownServer(context))) {
+      this.fail('已保存「' + request.file + '」。服务器连接已变更，请在原笔记库打开。');
+      return;
+    }
+    const fresh: OpenRequest = { kind: request.kind, vault: request.vault, file: request.file, at: Date.now() };
+    if (request.kind === 'webdav') { fresh.webDavFingerprint = request.webDavFingerprint ?? ''; }
+    if (request.kind === 'server') { fresh.serverUrl = request.serverUrl; }
     const want: Want = {
       bundleName: 'com.vitreus.app',
       abilityName: 'EntryAbility',
-      parameters: { openRequest: OpenMarkdown.encodeRequest(request) }
+      parameters: { openRequest: OpenMarkdown.encodeRequest(fresh) }
     };
-    await context.startAbility(want);
-    context.terminateSelf();
+    try {
+      await context.startAbility(want);
+      if (seq === this.runSeq) { MiniWeb.leaveAbility(context); }
+    } catch (e) {
+      if (seq === this.runSeq) { this.fail('已保存「' + request.file + '」，暂未打开。可重新打开已保存的文件。'); }
+    }
   }
 
   private openMainApp(): void {
     const context = getContext(this) as common.UIAbilityContext;
     const want: Want = { bundleName: 'com.vitreus.app', abilityName: 'EntryAbility' };
-    context.startAbility(want).then(() => { context.terminateSelf(); }).catch(() => { context.terminateSelf(); });
+    context.startAbility(want).then(() => { MiniWeb.leaveAbility(context); }).catch(() => { MiniWeb.leaveAbility(context); });
   }
 
   private exit(): void {
-    (getContext(this) as common.UIAbilityContext).terminateSelf();
+    MiniWeb.leaveAbility(getContext(this) as common.UIAbilityContext);
   }
 
   @Builder
@@ -262,9 +317,15 @@ struct OpenMarkdownPage {
             Text(this.message).fontSize(Theme.FS_CAPTION).fontColor(Theme.TEXT_SECONDARY)
               .textAlign(TextAlign.Center).width('90%')
             Row({ space: 12 }) {
-              if (this.targets.length > 0 && this.incoming !== undefined) {
+              if (this.savedFileName !== '') {
+                Button('重新打开').height(40).backgroundColor(Theme.ACCENT_DEEP).fontColor(Color.White)
+                  .onClick(() => { hapticLight(); this.retryOpen(); })
+              } else if (this.targets.length > 0 && this.incoming !== undefined) {
                 Button('重新选择').height(40).backgroundColor(Theme.ACCENT_DEEP).fontColor(Color.White)
-                  .onClick(() => { hapticLight(); this.phase = 'choosing'; this.message = ''; })
+                  .onClick(() => {
+                    hapticLight();
+                    if (this.incoming !== undefined) { this.start(this.incoming.source); }
+                  })
               }
               Button('关闭').height(40).backgroundColor(Theme.CHIP).fontColor(Theme.TEXT_SECONDARY)
                 .onClick(() => { this.exit(); })

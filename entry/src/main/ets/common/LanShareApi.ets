@@ -1,4 +1,4 @@
-// 伺服器管理 API 公共封装（仅回环 http://127.0.0.1:6791/api/admin/lan-share）
+// 服务器管理 API 公共封装（仅回环 http://127.0.0.1:6791/api/admin/lan-share）
 // LanServerPage（持久开关）与 LocalWeb 悬浮球面板（会话开关）共用同一 serverB
 import { http } from '@kit.NetworkKit';
 import { wifiManager } from '@kit.ConnectivityKit';
@@ -62,7 +62,7 @@ export class LanShareApi {
     return out;
   }
 
-  // 加密连接偏好（伺服器页开关写入；悬浮球面板等其他开启入口自动沿用）
+  // 加密连接偏好（服务器页开关写入；悬浮球面板等其他开启入口自动沿用）
   static tlsPreferred(): boolean {
     return AppStorage.get<boolean>('lanShareTls') === true;
   }
@@ -80,8 +80,7 @@ export class LanShareApi {
     return LanShareApi.call(null);
   }
 
-  static async enable(user: string, pass: string, port: number): Promise<LanShareStatus | null> {
-    const tls = LanShareApi.tlsPreferred();
+  static async enable(user: string, pass: string, port: number, tls: boolean = LanShareApi.tlsPreferred()): Promise<LanShareStatus | null> {
     const body: LanShareApiBody = { action: 'enable', user: user, pass: pass, port: port, tls: tls, ips: LanShareApi.getAllLanIps() };
     return LanShareApi.call(body);
   }

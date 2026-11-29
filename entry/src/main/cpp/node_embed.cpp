@@ -1,6 +1,8 @@
 // Node 嵌入实现 —— 只 include Node 头（node.h 会拉进 Node 版 NAPI 声明），
 // 绝不 include 鸿蒙 native_api.h（两者都声明 napi_* 会签名冲突，所以拆两个编译单元）
 #include "node.h"
+#include "node_api.h"
+#include <dlfcn.h>
 #include "uv.h"
 #include <cstdio>
 #include <string>
@@ -10,6 +12,98 @@
 #include <memory>
 #include <atomic>
 #include <unistd.h>
+
+// ── 公网访问：App 内 Cloudflare Quick Tunnel ──────────────────────────────
+// libvtunnel.so 是 cloudflared 编成的 c-shared 库（约 29 MB），只在开启公网访问时
+// 才 dlopen。JS 侧：process._linkedBinding('vitreus_tunnel').start/stop/running
+namespace {
+struct TunnelLib {
+    int (*start)(const char *) = nullptr;
+    void (*stop)() = nullptr;
+    int (*running)() = nullptr;
+};
+
+TunnelLib *loadTunnel() {
+    static TunnelLib lib;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        void *handle = dlopen("libvtunnel.so", RTLD_NOW);
+        if (handle) {
+            lib.start = reinterpret_cast<int (*)(const char *)>(dlsym(handle, "VitreusTunnelStart"));
+            lib.stop = reinterpret_cast<void (*)()>(dlsym(handle, "VitreusTunnelStop"));
+            lib.running = reinterpret_cast<int (*)()>(dlsym(handle, "VitreusTunnelRunning"));
+        }
+    }
+    return lib.start && lib.stop && lib.running ? &lib : nullptr;
+}
+
+// libentry.so 同时链接鸿蒙 libace_napi 与 libnode，裸调 napi_* 会解析到鸿蒙那套（实测
+// napi_define_properties 空指针崩溃）。这里一律从 libnode 显式取 Node 版 N-API。
+struct NodeApi {
+    decltype(&napi_create_int32) createInt32 = nullptr;
+    decltype(&napi_get_cb_info) getCbInfo = nullptr;
+    decltype(&napi_get_value_string_utf8) getString = nullptr;
+    decltype(&napi_define_properties) defineProperties = nullptr;
+};
+
+const NodeApi &nodeApi() {
+    static NodeApi api = [] {
+        NodeApi result;
+        void *node = dlopen("libnode.so.137", RTLD_NOW | RTLD_NOLOAD);
+        if (node) {
+            result.createInt32 = reinterpret_cast<decltype(&napi_create_int32)>(dlsym(node, "napi_create_int32"));
+            result.getCbInfo = reinterpret_cast<decltype(&napi_get_cb_info)>(dlsym(node, "napi_get_cb_info"));
+            result.getString = reinterpret_cast<decltype(&napi_get_value_string_utf8)>(dlsym(node, "napi_get_value_string_utf8"));
+            result.defineProperties = reinterpret_cast<decltype(&napi_define_properties)>(dlsym(node, "napi_define_properties"));
+        }
+        return result;
+    }();
+    return api;
+}
+
+napi_value tunnelInt(napi_env env, int value) {
+    napi_value result = nullptr;
+    nodeApi().createInt32(env, value, &result);
+    return result;
+}
+
+// start(args: string /* '\x1f' 分隔 */) → 0 已启动 / 1 已在运行 / -1 库不可用
+napi_value TunnelStart(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1];
+    nodeApi().getCbInfo(env, info, &argc, argv, nullptr, nullptr);
+    TunnelLib *lib = loadTunnel();
+    if (!lib || argc < 1) return tunnelInt(env, -1);
+    size_t length = 0;
+    if (nodeApi().getString(env, argv[0], nullptr, 0, &length) != napi_ok) return tunnelInt(env, -1);
+    std::string args(length, '\0');
+    nodeApi().getString(env, argv[0], args.data(), length + 1, &length);
+    return tunnelInt(env, lib->start(args.c_str()));
+}
+
+napi_value TunnelStop(napi_env env, napi_callback_info) {
+    if (TunnelLib *lib = loadTunnel()) lib->stop();
+    return nullptr;
+}
+
+napi_value TunnelRunning(napi_env env, napi_callback_info) {
+    TunnelLib *lib = loadTunnel();
+    return tunnelInt(env, lib ? lib->running() : -1);
+}
+
+napi_value InitTunnelBinding(napi_env env, napi_value exports) {
+    napi_property_descriptor props[] = {
+        {"start", nullptr, TunnelStart, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"stop", nullptr, TunnelStop, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"running", nullptr, TunnelRunning, nullptr, nullptr, nullptr, napi_default, nullptr},
+    };
+    const NodeApi &api = nodeApi();
+    if (!api.createInt32 || !api.getCbInfo || !api.getString || !api.defineProperties) return exports;
+    api.defineProperties(env, exports, sizeof(props) / sizeof(props[0]), props);
+    return exports;
+}
+} // namespace
 
 // 供 napi_init.cpp 调用（那里只碰鸿蒙 NAPI）
 void vitreusNodeMain(const char *scriptC, const char *statusC, const char *vaultOverrideC, const char *webDavRuntimeC, bool strictVaultRoot) {
@@ -172,6 +266,7 @@ void vitreusNodeMain(const char *scriptC, const char *statusC, const char *vault
                 return;
             }
             log("CreateEnvironment OK");
+            node::AddLinkedBinding(envPtr, "vitreus_tunnel", InitTunnelBinding);
 
             // 嵌入式关键：JS 抛未捕获异常时 Node 默认 exit() 会拉崩整个 app。
             // 改写为：记日志 + 停事件循环（uv_stop），宿主进程安全。

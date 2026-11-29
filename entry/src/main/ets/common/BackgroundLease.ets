@@ -6,6 +6,11 @@ export class BackgroundLease {
   private static pending: Promise<void> = Promise.resolve();
   private static active: boolean = false;
 
+  // 现在是否持有长时任务（局域网服务/AI 连接开着时）：持有时后台不会被冻结
+  static isActive(): boolean {
+    return BackgroundLease.active;
+  }
+
   static forget(): void {
     BackgroundLease.active = false;
   }

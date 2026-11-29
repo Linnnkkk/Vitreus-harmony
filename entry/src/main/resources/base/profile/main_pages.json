@@ -8,6 +8,7 @@
     "pages/Index",
     "pages/NodeTest",
     "pages/LocalWeb",
+    "pages/VaultWindowPage",
     "pages/About",
     "pages/LanServerPage",
     "pages/AiConnectPage",
@@ -19,6 +20,9 @@
     "pages/QuickNote",
     "pages/OpenMarkdownPage",
     "pages/PrivacyPage",
-    "pages/SupportAuthor"
+    "pages/SupportAuthor",
+    "pages/WidgetConfig",
+    "pages/WidgetView",
+    "pages/AppCover"
   ]
 }

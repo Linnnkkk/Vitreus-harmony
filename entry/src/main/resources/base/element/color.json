@@ -31,6 +31,10 @@
     {
       "name": "card_plus_fg",
       "value": "#3B4390"
+    },
+    {
+      "name": "card_link",
+      "value": "#5B4FD6"
     }
   ]
 }

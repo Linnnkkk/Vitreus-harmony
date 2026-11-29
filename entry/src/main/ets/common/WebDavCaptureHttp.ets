@@ -38,7 +38,7 @@ class WebDavCaptureRequester {
       const parsed = new url.URL(normalized);
       if (config.enabled && vaultId !== '' && parsed.username === '' && parsed.password === '' &&
         parsed.search === '' && parsed.hash === '' && (parsed.protocol === 'http:' || parsed.protocol === 'https:')) {
-        this.base = normalized;
+        this.base = WebDavSettings.requestUrl(normalized);
         this.authorization = 'Basic ' + new util.Base64Helper().encodeToStringSync(
           new util.TextEncoder().encode(user + ':' + pwd));
       }

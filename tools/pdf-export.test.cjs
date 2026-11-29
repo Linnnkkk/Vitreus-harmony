@@ -6,12 +6,11 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-process.env.ESBUILD_BINARY_PATH ||= '/tmp/ignis-build-deps-20261028/node_modules/@esbuild/linux-arm64/bin/esbuild';
-const { transformSync } = require('/home/coder/workspace/Developing/ignis-study/node_modules/esbuild');
+const { stripTypeScriptTypes } = require('node:module');
 const sourcePath = path.join(__dirname, '../entry/src/main/ets/common/PdfExport.ets');
 const source = fs.readFileSync(sourcePath, 'utf8')
   .replace(/^import .*;\r?\n/gm, '').replace(/export class PdfExport\b/, 'class PdfExport');
-const code = transformSync(source + '\nglobalThis.PdfExport = PdfExport;', { loader: 'ts', target: 'es2020' }).code;
+const code = stripTypeScriptTypes(source + '\nglobalThis.PdfExport = PdfExport;');
 const documentUrl = 'https://vault.example/obsidian';
 const savedUri = 'file://docs/storage/Users/currentUser/Download/actual-name.pdf';
 const pdf = new Uint8Array(Buffer.from('%PDF-1.7\nfixture body\n%%EOF\n'));
@@ -33,6 +32,7 @@ function fixture(overrides = {}) {
     getUrl: () => currentUrl,
     getLastJavascriptProxyCallingFrameUrl: () => caller,
     runJavaScript: async script => {
+      if (script.includes('__vitreusPdfPickerOpened')) { return settings.pickerState ?? '"ready"'; }
       events.push('reply');
       vm.runInNewContext(script, { window: { __vitreusPdfResult: (id, result) => replies.push({ id, ...JSON.parse(JSON.stringify(result)) }) } });
     }
@@ -117,6 +117,14 @@ function failed(f, message, canceled = false) {
   assert.equal(f.timers.size, 0);
 }
 
+test('an expired web export does not open a picker or write a file', async () => {
+  const f = fixture({ pickerState: '"expired"' });
+  await f.render();
+  assert.equal(f.events.includes('picker'), false);
+  assert.equal(f.events.includes('write'), false);
+  failed(f, /timed out/);
+});
+
 test('export/onPageEnd/poll/save writes exactly the PDF view, closes, then replies with picker URI', async () => {
   const backing = new Uint8Array(pdf.length + 8); backing.fill(255); backing.set(pdf, 3);
   const f = fixture({ bytes: backing.subarray(3, 3 + pdf.length) });
@@ -178,14 +186,15 @@ for (const stage of ['createPdf', 'picker']) {
     f.navigate('https://vault.example/replaced');
     pending.resolve(stage === 'createPdf' ? { pdfArrayBuffer: () => pdf } : [savedUri]); await flush();
     assert.equal(f.events.includes('open'), false); assert.deepEqual(f.replies, []);
-    await f.fire('timeout'); assert.equal(f.timers.size, 0);
+    if (stage === 'createPdf') await f.fire('timeout');
+    assert.equal(f.timers.size, 0);
   });
 }
 test('unavailable view while picker is pending cannot write', async () => {
   const pending = deferred(), f = fixture({ pickerPromise: pending.promise }); await f.render();
   f.setAvailable(false); pending.resolve([savedUri]); await flush();
   assert.equal(f.events.includes('open'), false); assert.equal(f.replies.some(r => r.ok), false);
-  await f.fire('timeout');
+  assert.equal(f.timers.size, 0);
 });
 
 test('concurrent export is rejected while original job completes once', async () => {
@@ -210,17 +219,24 @@ test('waiting resource polls never save; deadline fails and clears all timers', 
   await f.fire('interval'); assert.equal(f.events.includes('createPdf'), false);
   await f.fire('timeout'); failed(f, /timed out/);
 });
-for (const stage of ['createPdf', 'picker']) {
-  test('timeout during pending ' + stage + ' rejects late completion and blocks a second save', async () => {
-    const pending = deferred(), f = fixture({ [stage === 'createPdf' ? 'createPromise' : 'pickerPromise']: pending.promise });
-    await f.render(); await f.fire('timeout'); failed(f, /timed out/);
-    f.start(undefined, 2); assert.match(f.replies[1].error, /in progress/);
-    pending.resolve(stage === 'createPdf' ? { pdfArrayBuffer: () => pdf } : [savedUri]); await flush();
-    assert.equal(f.events.includes('open'), false); assert.equal(f.replies.some(r => r.ok), false);
-    f.settings.createPromise = undefined; f.settings.pickerPromise = undefined;
-    await f.render(); assert.equal(f.replies.at(-1).ok, true);
-  });
-}
+test('renderer timeout rejects late completion and blocks overlapping native renders', async () => {
+  const pending = deferred(), f = fixture({ createPromise: pending.promise });
+  await f.render(); await f.fire('timeout'); failed(f, /timed out/);
+  f.start(undefined, 2); assert.match(f.replies[1].error, /in progress/);
+  pending.resolve({ pdfArrayBuffer: () => pdf }); await flush();
+  assert.equal(f.events.includes('open'), false);
+  f.settings.createPromise = undefined;
+  await f.render(); assert.equal(f.replies.at(-1).ok, true);
+});
+
+test('an open system save picker is not subject to the rendering deadline', async () => {
+  const pending = deferred(), f = fixture({ pickerPromise: pending.promise });
+  await f.render();
+  assert.equal(f.timers.size, 0);
+  f.start(undefined, 2); assert.match(f.replies[0].error, /in progress/);
+  pending.resolve([savedUri]); await flush();
+  assert.equal(f.replies.at(-1).ok, true);
+});
 for (const fail of ['prepare', 'poll']) {
   test(fail + ' JavaScript failure returns renderer error without disk writes', async () => {
     const f = fixture({ fail }); f.start(); await f.prepare();

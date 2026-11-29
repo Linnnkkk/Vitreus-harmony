@@ -137,8 +137,20 @@ export class PdfExport {
       }
       const options = new picker.DocumentSaveOptions();
       options.newFileNames = [job.filename];
-      const uris = await new picker.DocumentViewPicker(this.context()).save(options);
+      // The bundled shim stops its render timeout while the user chooses a destination.
+      const pickerState = await this.main.runJavaScript('typeof window.__vitreusPdfPickerOpened === "function"' +
+        ' ? (window.__vitreusPdfPickerOpened(' + job.id.toString() + ') ? "ready" : "expired") : "legacy"');
       if (!this.current(token)) { return; }
+      if (pickerState.replace(/^"|"$/g, '') === 'expired') {
+        this.fail(token, 'PDF export timed out');
+        return;
+      }
+      this.stopDeadline();
+      const uris = await new picker.DocumentViewPicker(this.context()).save(options);
+      if (!this.current(token)) {
+        this.fail(token, 'PDF page is no longer active', true);
+        return;
+      }
       if (uris.length === 0 || uris[0] === '') { this.fail(token, 'PDF save canceled', true); return; }
       const uri = uris[0];
       // Write only the view's bytes, then close successfully before reporting completion.
@@ -158,6 +170,13 @@ export class PdfExport {
     } finally { this.saving = false; }
   }
 
+  private stopDeadline(): void {
+    if (this.deadline !== -1) {
+      clearTimeout(this.deadline);
+      this.deadline = -1;
+    }
+  }
+
   private stopPolling(): void {
     if (this.pollTimer !== -1) { clearInterval(this.pollTimer); this.pollTimer = -1; }
   }
@@ -171,7 +190,7 @@ export class PdfExport {
     if (job === null || job.token !== token) { return; }
     this.job = null;
     this.stopPolling();
-    if (this.deadline !== -1) { clearTimeout(this.deadline); this.deadline = -1; }
+    this.stopDeadline();
     this.reply(job.id, job.documentUrl, result);
     try { this.controller.loadUrl('about:blank'); } catch (e) { /* Already detached. */ }
   }

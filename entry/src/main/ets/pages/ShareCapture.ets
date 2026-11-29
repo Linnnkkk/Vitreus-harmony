@@ -1,3 +1,4 @@
+import { MiniWeb } from '../common/MiniWeb';
 import { Want } from '@kit.AbilityKit';
 import common from '@ohos.app.ability.common';
 import { QuickCapture, SharePayload, VaultEntry, CaptureContext } from '../common/QuickCapture';
@@ -7,8 +8,8 @@ import { hapticSuccess, hapticLight } from '../common/Haptics';
 import { GlassCard } from '../components/GlassCard';
 import { Theme } from '../common/Theme';
 import { CapturePathTemplate } from '../common/CapturePathTemplate';
-import { RemoteVault, RemoteCaptureOperation, RemoteCapture } from '../common/RemoteCapture';
-import { RemoteCaptureService } from '../common/RemoteCaptureService';
+import { RemoteCaptureOperation, RemoteCapture } from '../common/RemoteCapture';
+import { CaptureRemoteTarget, RemoteCaptureService } from '../common/RemoteCaptureService';
 import { CaptureModeSettings } from '../common/CaptureModeSettings';
 
 const RECEIVE_TIMEOUT_MS = 4000;
@@ -48,14 +49,18 @@ struct ShareCapture {
   @State private canSkipClip: boolean = false;
   @State private undone: boolean = false;
   @State private undoFailed: boolean = false;
+  @StorageLink('shareReceiving') @Watch('onShareReceiving') private receiveTick: number = 0;
   @StorageLink('shareReady') @Watch('onReadyChanged') private readyTick: number = 0;
   @StorageLink('shareDebug') private shareDebug: string = '';
   // 多库：待选列表与当前选中（有多个库时让用户点一下）
   @State private vaultOptions: string[] = [];
   @State private selectedVault: string = '';
+  private localVaults: VaultEntry[] = [];
+  private selectedVaultPath: string = '';
   @State private remoteMode: boolean = false;
-  @State private remoteVaults: RemoteVault[] = [];
+  @State private remoteVaults: CaptureRemoteTarget[] = [];
   @State private remoteVaultId: string = '';
+  @State private remoteVaultFingerprint: string = '';
   @State private targetLoading: boolean = false;
   @State private targetError: string = '';
   @State private undoing: boolean = false;
@@ -66,6 +71,7 @@ struct ShareCapture {
   private consumedTick: number = 0;
   private autoCloseTimer: number = -1;
   private receiveTimer: number = -1;
+  private leaveTimer: number = -1;
   private workTimer: number = -1;
   private choiceTimer: number = -1;
   private runSeq: number = 0;
@@ -76,13 +82,26 @@ struct ShareCapture {
   private lastLine: string = '';
 
   aboutToAppear(): void {
-    this.finished = false;
     this.remoteMode = CaptureModeSettings.isRemote(getContext(this) as common.UIAbilityContext);
+    this.onShareReceiving('');
+    this.consume();
+  }
+
+  onShareReceiving(propName: string): void {
+    if (this.receiveTick === 0 || this.receiveTick === this.consumedTick) { return; }
+    this.runSeq++;
+    this.targetSeq++;
+    this.finished = false;
+    this.clearTimers();
+    this.leaving = false;
+    this.canSkipClip = false;
+    this.skipResolver = null;
+    this.setPhase('receiving');
+    this.hint = '正在接收分享内容…';
     // 分享数据迟迟不来 → 给结论，不留用户干等（仅在 still waiting 时触发）
     this.receiveTimer = setTimeout(() => {
       this.markReceivingFailed();
     }, RECEIVE_TIMEOUT_MS);
-    this.consume();
   }
 
   onReadyChanged(propName: string): void {
@@ -90,7 +109,8 @@ struct ShareCapture {
   }
 
   private consume(): void {
-    if (this.readyTick === 0 || this.readyTick === this.consumedTick) {
+    if (this.readyTick === 0 || this.readyTick === this.consumedTick ||
+      this.readyTick !== AppStorage.get<number>('shareReceiving')) {
       return;
     }
     this.consumedTick = this.readyTick;
@@ -103,6 +123,7 @@ struct ShareCapture {
     this.savedDestination = '';
     this.undone = false;
     this.undoFailed = false;
+    this.undoing = false;
     this.lastCapture = null;
     this.lastRemote = null;
     this.lastNote = '';
@@ -157,23 +178,35 @@ struct ShareCapture {
     this.remoteVaults = [];
     const wantedVault = this.remoteVaultId;
     this.vaultOptions = [];
+    this.localVaults = [];
     this.selectedVault = '';
+    this.selectedVaultPath = '';
     const context = getContext(this) as common.UIAbilityContext;
     try {
       if (remote) {
         const vaults = await RemoteCaptureService.list(context);
         if (seq !== this.targetSeq || !this.remoteMode) { return; }
         this.remoteVaults = vaults;
-        this.remoteVaultId = vaults.some((v: RemoteVault) => v.id === wantedVault) ? wantedVault :
-          (vaults.length === 1 ? vaults[0].id : '');
+        if (wantedVault.startsWith('webdav:')) {
+          if (this.selectedRemoteName() === '' && vaults.length > 0) {
+            this.targetError = '原来的 WebDAV 连接已变更，请重新选择笔记库';
+          }
+        } else {
+          const target = vaults.find((v: CaptureRemoteTarget) => v.id === wantedVault) ??
+            (vaults.length === 1 ? vaults[0] : undefined);
+          this.remoteVaultId = target?.id ?? '';
+          this.remoteVaultFingerprint = target?.webDavFingerprint ?? '';
+        }
         if (vaults.length === 0) { this.targetError = '服务器没有可用的笔记库'; }
       } else {
         const vault = await QuickCapture.resolveVaultAsync(context);
         if (seq !== this.targetSeq || this.remoteMode) { return; }
         const all = QuickCapture.listVaults(context);
-        this.vaultOptions = all.map((v: VaultEntry) => v.name);
-        const selected = all.filter((v: VaultEntry) => v.path === vault);
-        this.selectedVault = selected.length > 0 ? selected[0].name : '';
+        this.localVaults = all;
+        this.vaultOptions = all.map((v: VaultEntry) =>
+          all.filter((entry: VaultEntry) => entry.name === v.name).length > 1 ? v.path : v.name);
+        const index = all.findIndex((v: VaultEntry) => v.path === vault);
+        if (index >= 0) { this.selectLocalVault(index); }
         if (vault === '' || all.length === 0) { this.targetError = '找不到笔记库，请回主界面完成初始化'; }
       }
     } catch (e) {
@@ -183,13 +216,22 @@ struct ShareCapture {
     }
   }
 
+  private selectLocalVault(index: number): void {
+    const vault = this.localVaults[index];
+    if (vault === undefined) { return; }
+    this.selectedVaultPath = vault.path;
+    this.selectedVault = this.vaultOptions[index];
+    this.targetError = '';
+  }
+
   private async saveSelected(): Promise<void> {
     if (this.phase !== 'choosing' || this.targetLoading || this.finished) { return; }
     if (!this.remoteMode) {
-      if (this.selectedVault !== '') { this.saveTo(this.selectedVault, this.runSeq); }
+      if (this.selectedVaultPath !== '') { this.saveTo(this.selectedVaultPath, this.runSeq); }
       return;
     }
-    const matches = this.remoteVaults.filter((v: RemoteVault) => v.id === this.remoteVaultId);
+    const matches = this.remoteVaults.filter((v: CaptureRemoteTarget) => v.id === this.remoteVaultId &&
+      (v.webDavFingerprint ?? '') === (this.remoteVaultFingerprint ?? ''));
     if (matches.length !== 1) { this.targetError = '请先选择远程笔记库'; return; }
     const seq = this.runSeq;
     this.setPhase('working');
@@ -211,7 +253,7 @@ struct ShareCapture {
   }
 
   // 落盘：抓正文或纯文本
-  private async saveTo(vaultName: string, seq: number): Promise<void> {
+  private async saveTo(vaultPath: string, seq: number): Promise<void> {
     if (seq !== this.runSeq || this.finished) {
       return;
     }
@@ -231,19 +273,14 @@ struct ShareCapture {
     }, WORK_TIMEOUT_MS);
     const context = getContext(this) as common.UIAbilityContext;
     const text = this.pendingText !== '' ? this.pendingText : this.payloadText;
-    const allForSelection: VaultEntry[] = QuickCapture.listVaults(context);
-    let remembered = false;
-    for (const v of allForSelection) {
-      if (v.name === vaultName) {
-        QuickCapture.setActiveVaultPath(v.path);
-        remembered = true;
-        break;
-      }
+    const vault = QuickCapture.listVaults(context).find((entry: VaultEntry) => entry.path === vaultPath);
+    if (vault === undefined) {
+      this.clearTimers();
+      this.targetError = '选中的笔记库已不可用，请重新读取并选择';
+      return;
     }
-    if (!remembered) {
-      QuickCapture.setActiveVault(vaultName);
-    }
-    this.vaultName = vaultName;
+    QuickCapture.setActiveVaultPath(vault.path);
+    this.vaultName = vault.name;
     this.clipped = false;
     this.degraded = false;
     this.degradedHint = '';
@@ -264,15 +301,17 @@ struct ShareCapture {
         };
       });
       const clip: ClipResult = await Promise.race([WebClip.fetch(url), skipPromise]);
+      if (seq !== this.runSeq || this.finished) { return; }
       this.canSkipClip = false;
       this.skipResolver = null;
       this.step = 2;
-      if (seq !== this.runSeq || this.finished) {
+      if (!QuickCapture.listVaults(context).some((entry: VaultEntry) => entry.path === vaultPath)) {
+        this.fail('原笔记库已不可用，内容仍可重试', 'retry');
         return;
       }
       if (clip.ok && clip.body !== '') {
         const capture = QuickCapture.createClipCaptureContextAt(
-          context, clip.title, url, clip.metadata, capturedAt);
+          context, clip.title, url, clip.metadata, capturedAt, vaultPath);
         const note = QuickCapture.saveClipWithContext(capture, clip.title, url, clip.body, clip.metadata);
         if (note !== '') {
           const line = QuickCapture.appendClipIndexWithContext(capture, note, url);
@@ -290,7 +329,7 @@ struct ShareCapture {
         }
       }
       // 抓取失败：退回只存链接，至少不丢内容，并明确告诉用户降级原因。
-      const fallbackCapture = QuickCapture.createQuickCaptureContextAt(context, text, capturedAt);
+      const fallbackCapture = QuickCapture.createQuickCaptureContextAt(context, text, capturedAt, undefined, vaultPath);
       const fallbackLine = QuickCapture.appendInboxWithContext(fallbackCapture, text, '');
       if (fallbackLine !== '') {
         this.lastCapture = fallbackCapture;
@@ -307,7 +346,7 @@ struct ShareCapture {
       return;
     }
 
-    const plainCapture = QuickCapture.createQuickCaptureContextAt(context, text, capturedAt);
+    const plainCapture = QuickCapture.createQuickCaptureContextAt(context, text, capturedAt, undefined, vaultPath);
     const line = QuickCapture.appendInboxWithContext(plainCapture, text, '');
     if (line !== '') {
       this.lastCapture = plainCapture;
@@ -365,6 +404,10 @@ struct ShareCapture {
   }
 
   private clearTimers(): void {
+    if (this.leaveTimer !== -1) {
+      clearTimeout(this.leaveTimer);
+      this.leaveTimer = -1;
+    }
     if (this.autoCloseTimer !== -1) {
       clearTimeout(this.autoCloseTimer);
       this.autoCloseTimer = -1;
@@ -411,9 +454,10 @@ struct ShareCapture {
     this.getUIContext().animateTo({ duration: Theme.MS_LEAVE, curve: Curve.EaseIn }, () => {
       this.leaving = true;
     });
-    setTimeout(() => {
+    this.leaveTimer = setTimeout(() => {
+      this.leaveTimer = -1;
       const context = getContext(this) as common.UIAbilityContext;
-      context.terminateSelf();
+      MiniWeb.leaveAbility(context);
     }, Theme.MS_LEAVE + 20);
   }
 
@@ -450,18 +494,20 @@ struct ShareCapture {
   private async undo(): Promise<void> {
     if (this.undoing || this.undone) { return; }
     this.holdOpen();
-    if (this.lastRemote !== null) {
+    const remote = this.lastRemote;
+    if (remote !== null) {
+      const seq = this.runSeq;
       this.undoing = true;
       try {
-        await RemoteCaptureService.undo(getContext(this) as common.UIAbilityContext, this.lastRemote);
-        this.undone = true;
-        this.undoFailed = false;
+        await RemoteCaptureService.undo(getContext(this) as common.UIAbilityContext, remote);
+        if (this.runSeq === seq && this.lastRemote === remote) {
+          this.undone = true;
+          this.undoFailed = false;
+        }
       } catch (e) {
-        // 失败时不能把 undone 置 true：入口守卫是 `undoing || undone`，
-        // 置了 true 就再也点不动，只能干看着"撤销失败"。
-        this.undoFailed = true;
+        if (this.runSeq === seq && this.lastRemote === remote) { this.undoFailed = true; }
       } finally {
-        this.undoing = false;
+        if (this.runSeq === seq && this.lastRemote === remote) { this.undoing = false; }
       }
       return;
     }
@@ -500,9 +546,9 @@ struct ShareCapture {
       abilityName: 'EntryAbility'
     };
     context.startAbility(want).then(() => {
-      context.terminateSelf();
+      MiniWeb.leaveAbility(context);
     }).catch(() => {
-      context.terminateSelf();
+      MiniWeb.leaveAbility(context);
     });
   }
 
@@ -541,8 +587,9 @@ struct ShareCapture {
   }
 
   private selectedRemoteName(): string {
-    const matches = this.remoteVaults.filter((v: RemoteVault) => v.id === this.remoteVaultId);
-    return matches.length > 0 ? matches[0].name : '';
+    const matches = this.remoteVaults.filter((v: CaptureRemoteTarget) => v.id === this.remoteVaultId &&
+      (v.webDavFingerprint ?? '') === (this.remoteVaultFingerprint ?? ''));
+    return matches.length === 1 ? matches[0].name || matches[0].id : '';
   }
 
   private savedTitle(): string {
@@ -677,14 +724,21 @@ struct ShareCapture {
                 Text('正在读取笔记库…').fontSize(Theme.FS_CAPTION).fontColor(Theme.TEXT_SECONDARY)
               } else {
                 if (this.remoteMode && this.remoteVaults.length > 0) {
-                  Select(this.remoteVaults.map((v: RemoteVault): SelectOption => ({ value: v.name })))
+                  Select(this.remoteVaults.map((v: CaptureRemoteTarget): SelectOption => ({ value: v.name })))
                     .fontColor(Color.White)
                     .optionFontColor(Color.White)
                     .selectedOptionFontColor(Color.White)
                     .optionBgColor('#30365B')
                     .selectedOptionBgColor('#505B96')
                     .value(this.selectedRemoteName() || '请选择远程笔记库')
-                    .onSelect((index: number) => { this.intentId = RemoteCapture.newIntent(); this.remoteVaultId = this.remoteVaults[index].id; this.targetError = ''; })
+                    .onSelect((index: number) => {
+                      const vault = this.remoteVaults[index];
+                      if (vault === undefined) { return; }
+                      this.intentId = RemoteCapture.newIntent();
+                      this.remoteVaultId = vault.id;
+                      this.remoteVaultFingerprint = vault.webDavFingerprint ?? '';
+                      this.targetError = '';
+                    })
                 } else if (!this.remoteMode && this.vaultOptions.length > 0) {
                   Select(this.vaultOptions.map((name: string): SelectOption => ({ value: name })))
                     .fontColor(Color.White)
@@ -693,7 +747,7 @@ struct ShareCapture {
                     .optionBgColor('#30365B')
                     .selectedOptionBgColor('#505B96')
                     .value(this.selectedVault || '请选择本地笔记库')
-                    .onSelect((index: number) => { this.selectedVault = this.vaultOptions[index]; this.targetError = ''; })
+                    .onSelect((index: number) => { this.selectLocalVault(index); })
                 }
                 if (this.targetError !== '') {
                   Text(this.targetError).fontSize(Theme.FS_FOOT).fontColor(Theme.DANGER).width('100%')
@@ -704,7 +758,7 @@ struct ShareCapture {
                 Button('取消').height(40).backgroundColor(Theme.CHIP).fontColor(Theme.TEXT_SECONDARY)
                   .onClick(() => { this.exit(); })
                 Button('保存').layoutWeight(1).height(40).backgroundColor(Theme.ACCENT_DEEP).fontColor(Color.White)
-                  .enabled(!this.targetLoading && (this.remoteMode ? this.remoteVaultId !== '' : this.selectedVault !== ''))
+                  .enabled(!this.targetLoading && (this.remoteMode ? this.selectedRemoteName() !== '' : this.selectedVault !== ''))
                   .onClick(() => { hapticLight(); this.saveSelected(); })
               }.width('100%')
             }

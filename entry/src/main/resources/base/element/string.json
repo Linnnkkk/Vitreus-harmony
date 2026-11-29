@@ -17,6 +17,10 @@
       "value": "Vitreus"
     },
     {
+      "name": "new_vault_window",
+      "value": "新增笔记窗口"
+    },
+    {
       "name": "permission_internet_reason",
       "value": "用于加载网页内容"
     },

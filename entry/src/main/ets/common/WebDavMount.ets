@@ -1,6 +1,5 @@
 import { http } from '@kit.NetworkKit';
-import { common } from '@kit.AbilityKit';
-import { WebDavSettings } from './WebDavSettings';
+import { WebDavConfig } from './WebDavSettings';
 import { VipService } from './VipService';
 
 interface MountedVault {
@@ -9,9 +8,8 @@ interface MountedVault {
 }
 
 export class WebDavMount {
-  static async verify(context: common.UIAbilityContext): Promise<string> {
-    const config = WebDavSettings.load(context);
-    if (config === undefined || !config.enabled) { return ''; }
+  static async verify(config: WebDavConfig): Promise<string> {
+    if (!config.enabled) { return ''; }
     if (!VipService.isVip()) { throw new Error('WebDAV 远程库需要会员权益，请先开通或恢复购买'); }
     const request = http.createHttp();
     try {

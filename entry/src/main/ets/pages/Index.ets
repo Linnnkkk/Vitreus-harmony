@@ -1,3 +1,7 @@
+import { NEW_VAULT_WINDOW_URI, startVaultWindow, supportsVaultWindow, vaultWindowLabel } from '../common/VaultWindow';
+import urlParser from '@ohos.url';
+import { floatingToolbarScript } from '../common/FloatingToolbar';
+import { VipService } from '../common/VipService';
 import { PdfExport } from '../common/PdfExport';
 import { webview } from '@kit.ArkWeb';
 import { picker, fileIo as fs } from '@kit.CoreFileKit';
@@ -7,8 +11,11 @@ import { router } from '@kit.ArkUI';
 import { ensurePermissions, LOCATION_PERMISSIONS } from '../common/AppPermissions';
 import { getStatusbarHeightVp } from '../common/SafeArea';
 import { WebPopupSheet } from '../common/WebPopupSheet';
+import { WebBackProbe } from '../common/WebBackProbe';
 import { isObsidianUri, obsidianUriScript } from '../common/ObsidianUri';
 import { getObsidianInsetScript } from '../common/ObsidianInset';
+import { themeFolderScript } from '../common/ObsidianThemeFolder';
+import { DESKTOP_EDGE_PROXY, DesktopEdgeBridge, DesktopWindowBar, desktopWebChrome, isDesktopWindowDevice } from '../components/DesktopWindowBar';
 import { RemoteCredentialStore, RemoteCredential } from '../common/RemoteCredentialStore';
 import { RemoteServerSettings } from '../common/RemoteServerSettings';
 import { OpenMarkdown } from '../common/OpenMarkdown';
@@ -21,6 +28,8 @@ class RemoteClipBridge {
 @Entry
 @Component
 struct WebShell {
+  private remoteCompanion: boolean = false;
+  private openingRemoteWindow: boolean = false;
   private webController: webview.WebviewController = new webview.WebviewController();
   private pdfExport: PdfExport = new PdfExport(this.webController,
     () => this.getUIContext().getHostContext() as common.UIAbilityContext,
@@ -31,6 +40,7 @@ struct WebShell {
   private url: string = '';
   @State private lastBackTime: number = 0;
   @State private exitTime: number = 0;
+  private backProbe: WebBackProbe = new WebBackProbe();
   @State private authPrompt: boolean = false;
   @State private authInputUser: string = '';
   @State private authInputPwd: string = '';
@@ -44,6 +54,7 @@ struct WebShell {
   private credential: RemoteCredential | undefined = undefined;
   private credentialLoad: Promise<void> = Promise.resolve();
   private credentialEpoch: number = 0;
+  private credentialServerUrl: string = '';
   // 缓存分区：服务器 + 非明文账号标签。账号未知时为空 → 注入脚本直接不启用缓存，
   // 宁可慢，也不让同一服务器上的两个账号共用一份插件缓存。
   private authEpoch: number = 0;
@@ -78,15 +89,16 @@ struct WebShell {
   private async resolveAuth(epoch: number, host: string): Promise<void> {
     await this.credentialLoad;
     if (!this.pageAlive || this.leaving || epoch !== this.authEpoch) { return; }
-    if (!this.trustedAuthHost(host)) { this.authCancel(); return; }
+    if (!this.trustedAuthHost(host)) { this.authCancel(); this.pendingAuthHost = ''; return; }
     const user = this.credential?.user ?? '';
     const pwd = this.credential?.pwd ?? '';
     if (!this.authAttempted && (user !== '' || pwd !== '')) {
       this.authAttempted = true;
+      this.pendingAuthHost = '';
       this.authConfirm(user, pwd);
       this.authCancel = (): void => {};
       this.authConfirm = (_user: string, _pwd: string): void => {};
-      this.watchdogTimer = setTimeout(() => { if (this.pageAlive) { this.showRescue = true; } }, 15000);
+      this.armLoadWatchdog();
       return;
     }
     this.authInputUser = user;
@@ -101,7 +113,7 @@ struct WebShell {
     }
     if (this.authSaving) { return; }
     const epoch = this.authEpoch;
-    const server = this.url;
+    const server = this.credentialServerUrl;
     const user = this.authInputUser.trim();
     const pwd = this.authInputPwd;
     this.authSaving = true;
@@ -113,7 +125,13 @@ struct WebShell {
       this.getUIContext().getPromptAction().showToast({ message: '凭据保存失败，尚未连接，请重试' });
       return;
     }
-    if (!this.trustedAuthHost(this.pendingAuthHost)) { this.authCancel(); this.authPrompt = false; return; }
+    if (!this.trustedAuthHost(this.pendingAuthHost)) {
+      this.authCancel();
+      this.pendingAuthHost = '';
+      this.authPrompt = false;
+      return;
+    }
+    this.pendingAuthHost = '';
     this.credential = { server: server, user: user, pwd: pwd };
     this.authAttempted = true;
     this.authConfirm(user, pwd);
@@ -122,12 +140,19 @@ struct WebShell {
     this.authInputPwd = '';
     this.authPrompt = false;
     this.showRescue = false;
-    this.watchdogTimer = setTimeout(() => { if (this.pageAlive) { this.showRescue = true; } }, 15000);
+    this.armLoadWatchdog();
   }
 
   private returnToLogin(): void {
+    if (this.remoteCompanion) {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      context.terminateSelf().catch(() => {});
+      return;
+    }
     if (this.leaving || !this.pageAlive) { return; }
     this.leaving = true;
+    this.cancelBackGesture();
+    this.clearLoadWatchdog();
     this.authCancel();
     this.authCancel = (): void => {};
     this.authConfirm = (_user: string, _pwd: string): void => {};
@@ -202,66 +227,130 @@ struct WebShell {
   @State private mainFrameFailed: boolean = false;
   private watchdogTimer: number = -1;
   private loadStartedAt: number = 0;
+
+  private clearLoadWatchdog(): void {
+    if (this.watchdogTimer !== -1) {
+      clearTimeout(this.watchdogTimer);
+      this.watchdogTimer = -1;
+    }
+  }
+
+  private armLoadWatchdog(): void {
+    this.clearLoadWatchdog();
+    this.watchdogTimer = setTimeout(() => {
+      this.watchdogTimer = -1;
+      if (this.pageAlive && !this.leaving && !this.authPrompt && this.pageLoading) {
+        this.showRescue = true;
+      }
+    }, 15000);
+  }
+
+  private beginRemoteLoad(): void {
+    this.loadStartedAt = Date.now();
+    this.mainFrameFailed = false;
+    this.pageLoading = true;
+    this.showRescue = false;
+    if (!this.authPrompt && this.pendingAuthHost === '') { this.armLoadWatchdog(); }
+  }
+
+  private failRemoteLoad(): void {
+    this.clearLoadWatchdog();
+    this.mainFrameFailed = true;
+    this.showRescue = true;
+  }
+
+  private finishRemoteLoad(): boolean {
+    if (this.mainFrameFailed || !this.pageAlive || this.leaving) { return false; }
+    this.clearLoadWatchdog();
+    this.showRescue = false;
+    this.pageLoading = false;
+    return true;
+  }
+
+  private resumeRemoteLoad(): void {
+    if (!this.mainFrameFailed) {
+      this.showRescue = false;
+      this.armLoadWatchdog();
+      return;
+    }
+    this.beginRemoteLoad();
+    try {
+      this.webController.loadUrl(this.url);
+    } catch (err) {
+      this.failRemoteLoad();
+    }
+  }
   // 网页弹窗（window.open / OAuth）：Custom Frames 等插件会在 iframe 里弹登录窗，
   // ArkWeb 宿主必须接住（不接=渲染进程阻塞、点击无响应）。issue#3
+  // 桌面卡片在 App 已打开时的请求：EntryAbility.onNewWant 递增，本页直接执行
+  @StorageLink('openRequestTick') @Watch('onOpenRequestTick') private openRequestTick: number = 0;
+  @StorageProp('miniEntering') private miniEntering: boolean = false;
   @State private popupShow: boolean = false;
   @State private popupHost: string = '';
   @State private popupEpoch: number = 0;
   private popupCtrl: webview.WebviewController = new webview.WebviewController();
 
   aboutToAppear() {
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    this.remoteCompanion = context.abilityInfo.name === 'VaultWindowAbility';
     this.remoteClipBridge.handler = (id: number): void => { this.readRemoteClipboard(id); };
     // 放行 iframe 第三方 cookie：Custom Frames 等插件嵌的站点（百度/Google）登录依赖
     // 3P cookie，内核默认不发不收导致"请开启cookie"无法登录（issue#3）
     webview.WebCookieManager.putAcceptThirdPartyCookieEnabled(true);
     this.refreshSafeArea();
     this.pageAlive = true;
+    if (!this.remoteCompanion) { AppStorage.setOrCreate('obsidianPageAlive', true); }
     this.leaving = false;
     this.authAttempted = false;
     this.authPrompt = false;
     this.pageLoading = true;
     this.showRescue = false;
     this.mainFrameFailed = false;
-    const serverUrl = AppStorage.get<string>('serverUrl') ?? '';
+    const serverUrl = RemoteServerSettings.load(context)?.server ??
+      (!this.remoteCompanion ? AppStorage.get<string>('serverUrl') ?? '' : '');
     if (serverUrl === '') {
       // 没有地址，回登录页填地址
       this.returnToLogin();
       return;
     }
+    this.credentialServerUrl = serverUrl;
     this.url = serverUrl;
     // 「用 Vitreus 打开」服务器上的库：用 ?vault= 直接进该库（同本地库的做法）
-    const open = OpenMarkdown.parseRequest(AppStorage.get<string>('openRequest'));
-    if (open !== undefined && open.kind === 'server') {
+    const open = !this.remoteCompanion ? OpenMarkdown.parseRequest(AppStorage.get<string>('openRequest')) : undefined;
+    if (open !== undefined && open.kind === 'server' && open.serverUrl === serverUrl) {
       this.url = serverUrl + (serverUrl.indexOf('?') >= 0 ? '&' : '?') + 'vault=' + encodeURIComponent(open.vault);
     }
     this.authDocumentUrl = serverUrl;
     this.credential = undefined;
     const credentialEpoch = ++this.credentialEpoch;
     this.credentialLoad = RemoteCredentialStore.load(serverUrl).then((credential: RemoteCredential | undefined): void => {
-      if (this.pageAlive && credentialEpoch === this.credentialEpoch && this.url === serverUrl) {
+      if (this.pageAlive && credentialEpoch === this.credentialEpoch && this.credentialServerUrl === serverUrl) {
         this.credential = credential;
       }
     }).catch((): void => {});
-    this.loadStartedAt = Date.now();
-
+    this.pendingAuthHost = '';
+    this.beginRemoteLoad();
     console.info('[remote-load] Web mounted');
-    // 看门狗：15s 内没等到 onPageEnd（页面加载失败/非网页服务）→ 浮出救援入口
-    this.watchdogTimer = setTimeout(() => {
-      this.showRescue = true;
-    }, 15000);
     // 权限申请已前移到 EntryAbility（app 启动即弹，本地/远程模式统一）
   }
 
-  onPageShow() { this.pdfVisible = true; }
+  onPageShow() {
+    this.desktopWindowActive = true;
+    this.pdfVisible = true;
+  }
 
   onPageHide() {
+    this.cancelBackGesture();
+    this.desktopWindowActive = false;
     this.pdfExport.cancel('PDF page was hidden');
     this.pdfVisible = false;
   }
 
   aboutToDisappear() {
+    this.cancelBackGesture();
     this.pdfExport.cancel('PDF page was closed');
     this.pageAlive = false;
+    if (!this.remoteCompanion) { AppStorage.setOrCreate('obsidianPageAlive', false); }
     this.credentialEpoch += 1;
     this.authEpoch += 1;
     this.credential = undefined;
@@ -269,9 +358,7 @@ struct WebShell {
     this.authConfirm = (_user: string, _pwd: string): void => {};
     this.authCancel = (): void => {};
     this.authInputPwd = '';
-    if (this.watchdogTimer !== -1) {
-      clearTimeout(this.watchdogTimer);
-    }
+    this.clearLoadWatchdog();
   }
 
   // ★ 上传修复：media URI（file://media/Photo_xxx）→ 沙箱缓存真实文件
@@ -305,17 +392,55 @@ struct WebShell {
 
   // 重定向回调：把 obsidian://… 投递给主页面的 Obsidian（window.OBS_ACT），并收起弹窗
   // 「用 Vitreus 打开」服务器上的库：页面加载后等 Obsidian 就绪再打开那篇笔记；请求只消费一次。
+  // 桌面卡片（kind=current）也走这里：App 已在本页时由 openRequestTick 直接触发，不重载页面。
+  private openDocumentReady: boolean = false;
+
   private deliverPendingOpen(): void {
+    if (this.remoteCompanion) { return; }
+    if (!this.openDocumentReady) { return; }
     const request = OpenMarkdown.parseRequest(AppStorage.get<string>('openRequest'));
-    if (request === undefined || request.kind !== 'server') { return; }
+    if (request === undefined || (request.kind !== 'server' && request.kind !== 'current')) { return; }
     AppStorage.setOrCreate('openRequest', '');
-    this.webController.runJavaScript(OpenMarkdown.openScript(request.file));
+    if (request.kind === 'server') {
+      const configured = RemoteServerSettings.load(this.getUIContext().getHostContext() as common.UIAbilityContext)?.server ??
+        AppStorage.get<string>('serverUrl') ?? '';
+      if (request.serverUrl !== configured || configured !== this.credentialServerUrl) {
+        this.getUIContext().getPromptAction().showToast({ message: '远程服务器已变更，请重新选择笔记库' });
+        return;
+      }
+    }
+    const script = OpenMarkdown.requestScript(request, VipService.isVip());
+    if (script !== '') { this.webController.runJavaScript(script); }
+  }
+
+  onOpenRequestTick(propName: string): void {
+    if (this.pageAlive) { this.deliverPendingOpen(); }
+  }
+
+  private async openRemoteWindow(): Promise<void> {
+    const origin = this.authOrigin(this.credentialServerUrl);
+    if (!supportsVaultWindow() || !this.pageAlive || !this.openDocumentReady || this.openingRemoteWindow ||
+      origin === '' || this.authOrigin(this.authDocumentUrl) !== origin) { return; }
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    this.openingRemoteWindow = true;
+    try {
+      await startVaultWindow(ctx, this.credentialServerUrl);
+    } catch (_) {
+      if (this.pageAlive) { this.getUIContext().getPromptAction().showToast({ message: '无法打开新窗口' }); }
+    } finally {
+      this.openingRemoteWindow = false;
+    }
   }
 
   private deliverObsidianUri(url: string): void {
     console.info('[popup] deliver obsidian uri: ' + url.substring(0, 80));
     this.webController.runJavaScript(obsidianUriScript(url));
     this.popupShow = false;
+  }
+
+  private cancelBackGesture(): void {
+    this.backProbe.cancel();
+    this.exitTime = 0;
   }
 
   onBackPress(): boolean {
@@ -328,6 +453,7 @@ struct WebShell {
     this.lastBackTime = now;
     // 网页弹窗在场：返回键先让弹窗内部后退，没有历史可退就收起弹窗（不能误触发下面的退出流程）
     if (this.popupShow) {
+      this.cancelBackGesture();
       try {
         if (this.popupCtrl.accessBackward()) {
           this.popupCtrl.backward();
@@ -349,30 +475,18 @@ struct WebShell {
       this.returnToLogin();
       return true;
     }
-    // ★ 死页兜底：JS 探测回调 400ms 不来（坏地址白屏，runJavaScript 永不返回）
-    //   → 直接走退出流程。之前依赖回调 = 白屏时按返回毫无反应，只能卸载重装
-    let probeAnswered: boolean = false;
-    setTimeout(() => {
-      if (!probeAnswered && this.pageAlive && !this.leaving) {
-        this.exitFlow();
-      }
-    }, 400);
-    // 有弹窗/面板（modal/命令面板/菜单等）→ Esc 关闭（返回上一级）；主页无弹窗 → 进入退出流程
-    this.webController.runJavaScript(
-      "(function(){var h=document.querySelector('.modal-container,.modal-bg,.modal,.suggestion-container,.suggestion,.menu,.prompt,.dropdown-menu,.notice');if(h){var o={key:'Escape',code:'Escape',keyCode:27,which:27,bubbles:true,cancelable:true};document.dispatchEvent(new KeyboardEvent('keydown',o));document.dispatchEvent(new KeyboardEvent('keyup',o));return '1';}return '0';})()",
-      (err: BusinessError, result: string) => {
-        probeAnswered = true;
-        if (err) {
-          console.error('[Index] probe error: ' + JSON.stringify(err));
-        }
-        // result 回传格式不稳定（'0' / '"0"' / 0）——规范化后再判断（issue侧划反馈）
-        const ans = String(result ?? '').replace(/["']/g, '').trim();
-        console.info('[Index] probe ans=' + ans);
-        if (ans === '0') {
-          this.exitFlow();
-        }
-      }
-    );
+    this.backProbe.run((done: (handled: boolean) => void): void => {
+      this.webController.runJavaScript(
+        "(function(){var h=document.querySelector('.modal-container,.modal-bg,.modal,.suggestion-container,.suggestion,.menu,.prompt,.dropdown-menu,.notice');if(h){var o={key:'Escape',code:'Escape',keyCode:27,which:27,bubbles:true,cancelable:true};document.dispatchEvent(new KeyboardEvent('keydown',o));document.dispatchEvent(new KeyboardEvent('keyup',o));return '1';}return '0';})()",
+        (err: BusinessError, result: string): void => {
+          const answer = String(result ?? '').replace(/["']/g, '').trim();
+          done(!err && answer === '1');
+        });
+    }, (handled: boolean): void => {
+      if (!this.pageAlive) { return; }
+      if (handled) { this.exitTime = 0; }
+      else { this.exitFlow(); }
+    });
     return true;
   }
 
@@ -388,7 +502,14 @@ struct WebShell {
     }
   }
 
-  build() {
+  @State private desktopWindowActive: boolean = true;
+  private desktopWindowReserve: number = 0;
+  private readonly desktopWindow: boolean = isDesktopWindowDevice();
+  private readonly edgeBridge: DesktopEdgeBridge = new DesktopEdgeBridge();
+  @State private webEdge: number = 0;
+
+  @Builder
+  webContent() {
     Stack({ alignContent: Alignment.Center }) {
       // Keep the renderer laid out; the opaque main Web covers it.
       Web({ src: 'about:blank', controller: this.pdfExport.controller })
@@ -406,6 +527,13 @@ struct WebShell {
         Web({ src: this.url, controller: this.webController })
         .onControllerAttached(() => {
           this.webController.registerJavaScriptProxy(this.pdfExport, 'vtPdf', ['export']);
+          if (this.desktopWindow) {
+            this.edgeBridge.onEdge = (inside: boolean): void => {
+              const next = Math.abs(this.webEdge) + 1;
+              this.webEdge = inside ? next : -next;
+            };
+            this.webController.registerJavaScriptProxy(this.edgeBridge, DESKTOP_EDGE_PROXY, ['edge']);
+          }
         })
         .javaScriptProxy({ object: this.remoteClipBridge, name: 'vtRemoteClip', methodList: ['read'], controller: this.webController })
         .javaScriptAccess(true)
@@ -452,13 +580,8 @@ struct WebShell {
           if (req !== null && req !== undefined) {
             try {
               if (req.isMainFrame()) {
-                this.mainFrameFailed = true;
+                this.failRemoteLoad();
                 console.info('[web:main-err] ' + req.getRequestUrl() + ' → ' + e.error.getErrorInfo());
-                if (this.watchdogTimer !== -1) {
-                  clearTimeout(this.watchdogTimer);
-                  this.watchdogTimer = -1;
-                }
-                this.showRescue = true;
               }
             } catch (err) {
               console.error('[web:err-check] ' + JSON.stringify(err));
@@ -487,10 +610,8 @@ struct WebShell {
           // 保留挑战 handler，等待冷启动保险箱读取；首个挑战不因 load 尚未完成强制重输。
           this.resolveAuth(epoch, event.host);
           // 等待用户输入期间不是连接超时，不让看门狗盖住认证面板。
-          if (this.watchdogTimer !== -1) {
-            clearTimeout(this.watchdogTimer);
-            this.watchdogTimer = -1;
-          }
+          this.clearLoadWatchdog();
+          this.showRescue = false;
           return true;
         })
         .onHttpErrorReceive((event) => {
@@ -554,11 +675,16 @@ struct WebShell {
             this.authDocumentUrl = url;
             if (this.authOrigin(url) !== this.authOrigin(this.url)) {
               this.authEpoch += 1;
+              this.pendingAuthHost = '';
               this.authCancel();
               this.authCancel = (): void => {};
               this.authConfirm = (_user: string, _pwd: string): void => {};
               this.authPrompt = false;
             }
+          }
+          if (url === NEW_VAULT_WINDOW_URI || url === NEW_VAULT_WINDOW_URI + '/') {
+            if (event.data.isMainFrame()) { this.openRemoteWindow(); }
+            return true;
           }
           if (url.startsWith('vitreus://')) {
             if (url.startsWith('vitreus://remote-clip-read?id=')) {
@@ -575,20 +701,18 @@ struct WebShell {
           }
           return false;
         })
-        .onPageBegin(() => { this.pdfExport.cancel('PDF document navigated'); })
+        .onPageBegin((event) => {
+          this.cancelBackGesture();
+          if (/^https?:\/\//i.test(event.url)) { this.beginRemoteLoad(); }
+          this.openDocumentReady = false;
+          this.pdfExport.cancel('PDF document navigated');
+        })
         .onPageEnd((event) => {
-          // 错误页也会触发 onPageEnd：主帧已失败时保住救援浮层，不撤销
-          if (this.mainFrameFailed) {
-            return;
-          }
-          // onPageEnd 到达 = 页面真实加载完成 → 撤销看门狗（正常路径不出救援 UI）
-          if (this.watchdogTimer !== -1) {
-            clearTimeout(this.watchdogTimer);
-            this.watchdogTimer = -1;
-          }
-          this.showRescue = false;
-          this.pageLoading = false;
+          // ArkWeb can end its own error document after notifying the main-frame failure.
+          if (!/^https?:\/\//i.test(event.url) || !this.finishRemoteLoad()) { return; }
           console.info('[remote-load] document complete +' + (Date.now() - this.loadStartedAt) + 'ms');
+          this.openDocumentReady = true;
+          if (this.desktopWindow) { this.safeRun(desktopWebChrome(this.desktopWindowReserve)); }
           this.deliverPendingOpen();
           // 一句可核实的诊断：客户端缓存层到底有没有装上、分区是否已定。
           // 没装上（scope 空）就等于没有加速，速度问题要按"未启用"排查。
@@ -597,13 +721,20 @@ struct WebShell {
           this.injectObsidianInset();
           const trustedMatch = this.url.match(/^https?:\/\/[^/]+/i);
           if (trustedMatch) {
+            this.safeRun(themeFolderScript(trustedMatch[0], false));
             this.safeRun("(function(trusted){if(location.origin.toLowerCase()!==trusted||window.__vtRemoteClipRead)return;var seq=0,pending={};window.__vtRemoteClipRead=function(){return new Promise(function(resolve){var id=++seq;pending[id]=resolve;try{window.vtRemoteClip.read(id);}catch(e){delete pending[id];resolve('');}setTimeout(function(){if(pending[id]){delete pending[id];resolve('');}},20000);});};window.__vtClipRead=window.__vtRemoteClipRead;window.__vtRemoteClipDone=function(id,text){var resolve=pending[id];if(resolve){delete pending[id];resolve(text);}};function patch(){try{var c=navigator.clipboard;if(c)c.readText=window.__vtRemoteClipRead;}catch(e){}try{var e=window.require&&window.require('electron');if(e&&e.clipboard)e.clipboard.readText=window.__vtRemoteClipRead;var r=window.require&&window.require('@electron/remote');if(r&&r.clipboard)r.clipboard.readText=window.__vtRemoteClipRead;}catch(e){}}patch();setTimeout(patch,1500);setTimeout(patch,4000);})(" + JSON.stringify(trustedMatch[0].toLowerCase()) + ")");
           }
           // 用户反馈：网页内按钮触发的手机振动体验差——覆盖 navigator.vibrate 让页面
           // 认为设备不支持振动（App 原生 Haptics.ets 不走此通道，不受影响）
           this.webController.runJavaScript("(function(){if(window.__vtNoVibe)return;window.__vtNoVibe=1;var off=function(){return false;};try{if(typeof Navigator!=='undefined'&&Navigator.prototype)Object.defineProperty(Navigator.prototype,'vibrate',{value:off,writable:true,configurable:true});}catch(e){}try{navigator.vibrate=off;}catch(e){}})()");
           // 注入可拖动悬浮球（吸附+入场动画+2秒吸回）；点击 = 回 Login 换地址
-          this.webController.runJavaScript(`(function(){if(window.__vtInited)return;window.__vtInited=1;var S={drag:false,moved:false,sx:0,sy:0,t0:0,hidden:false,atRight:true,autoSnap:0};var W=148;var fst=document.createElement('style');fst.textContent='@keyframes vtfabB{0%,100%{box-shadow:0 0 12px 3px rgba(155,232,180,.55),0 2px 8px rgba(0,0,0,.3)}50%{box-shadow:0 0 4px 1px rgba(155,232,180,.15),0 2px 8px rgba(0,0,0,.3)}}';document.head.appendChild(fst);function init(){if(!document.body||document.getElementById('vt-bar'))return;var bar=document.createElement('div');bar.id='vt-bar';bar.style.cssText='position:fixed;display:flex;gap:8px;white-space:nowrap;flex-wrap:nowrap;max-width:none;z-index:2147483647;user-select:none;-webkit-user-select:none;touch-action:none;transition:left .3s,opacity .3s,top .3s;';var a=document.createElement('div');a.id='vt-a';a.textContent='\u2039 Vitreus';a.style.cssText='white-space:nowrap;height:40px;line-height:40px;padding:0 18px;border-radius:20px;background:rgba(108,113,133,0.6);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);border:1px solid rgba(255,255,255,0.16);color:#E8EAF4;font-size:15px;font-weight:600;text-align:center;box-shadow:0 2px 8px rgba(0,0,0,0.3);cursor:pointer;';var b=document.createElement('div');b.id='vt-b';b.innerHTML='<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#E8EAF4" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>';b.style.cssText='width:44px;min-width:44px;flex-shrink:0;height:44px;box-sizing:border-box;display:flex;align-items:center;justify-content:center;border-radius:14px;background:rgba(108,113,133,0.6);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);border:1px solid rgba(255,255,255,0.16);color:#E8EAF4;font-size:21px;text-align:center;box-shadow:0 2px 8px rgba(0,0,0,0.3);cursor:pointer;';bar.appendChild(a);bar.appendChild(b);document.body.appendChild(bar);W=bar.offsetWidth||148;bar.style.width=W+'px';bar.style.left=(window.innerWidth-W-8)+'px';bar.style.top=(window.innerHeight/2-22)+'px';S={drag:false,moved:false,sx:0,sy:0,t0:0,hidden:false,atRight:true,autoSnap:0};function pt(e){if(e.touches&&e.touches[0])return{x:e.touches[0].clientX,y:e.touches[0].clientY};if(e.changedTouches&&e.changedTouches[0])return{x:e.changedTouches[0].clientX,y:e.changedTouches[0].clientY};return{x:e.clientX,y:e.clientY};}function snap(){clearTimeout(S.autoSnap);S.hidden=true;var cur=parseFloat(bar.style.left)||0;var cx=cur+W/2;if(cx<window.innerWidth/2){S.atRight=false;bar.style.left=(-W+14)+'px';}else{S.atRight=true;bar.style.left=(window.innerWidth-14)+'px';}bar.style.opacity='0.5';}function expand(){clearTimeout(S.autoSnap);S.hidden=false;bar.style.left=S.atRight?(window.innerWidth-W-8)+'px':'8px';bar.style.opacity='1';S.autoSnap=setTimeout(function(){if(!S.drag)snap();},2600);}function down(e){clearTimeout(S.autoSnap);var hit=e.target&&e.target.closest?e.target.closest('#vt-a,#vt-b,#vt-c'):null;S.action=hit?hit.id:'';S.drag=true;S.moved=false;var p=pt(e);S.sx=p.x;S.sy=p.y;S.t0=Date.now();var r=bar.getBoundingClientRect();bar._vx=r.left;bar._vy=r.top;bar.style.transition='none';bar.style.left=r.left+'px';bar.style.top=r.top+'px';e.preventDefault();}function move(e){if(!S.drag)return;var p=pt(e);var dx=p.x-S.sx,dy=p.y-S.sy;if(Math.abs(dx)>4||Math.abs(dy)>4)S.moved=true;var nx=Math.max(-W+14,Math.min(window.innerWidth-14,bar._vx+dx));var ny=Math.max(0,Math.min(window.innerHeight-44,bar._vy+dy));bar.style.left=nx+'px';bar.style.top=ny+'px';e.preventDefault();}function up(e){if(!S.drag)return;S.drag=false;bar.style.transition='left .3s,opacity .3s,top .3s';if(!S.moved&&Date.now()-S.t0<400){if(S.hidden){expand();}else{var t=S.action;if(t==='vt-b'){location.reload();}else if(t==='vt-a'){window.location.href='vitreus://switch';}}}else{snap();}}bar.addEventListener('mousedown',down);bar.addEventListener('touchstart',down,{passive:false});window.addEventListener('mousemove',move);window.addEventListener('touchmove',move,{passive:false});window.addEventListener('mouseup',up);window.addEventListener('touchend',up);setTimeout(function(){snap();},2000);}init();function onResize(){var el=document.getElementById('vt-bar');if(!el)return;var w=window.innerWidth,h=window.innerHeight;var l=parseFloat(el.style.left)||0,t=parseFloat(el.style.top)||60;var op=parseFloat(el.style.opacity)||1;if(op<0.6){if(S.atRight){el.style.left=(w-14)+'px';}else{el.style.left=(-W+14)+'px';}}else{el.style.left=Math.max(-W+14,Math.min(w-W-4,l))+'px';}el.style.top=Math.max(0,Math.min(h-44,t))+'px';}window.addEventListener('resize',onResize);window.__vtGuard=window.__vtGuard||setInterval(function(){var g=document.getElementById('vt-bar');if(!g){init();return;}var w=window.innerWidth,h=window.innerHeight;var l=parseFloat(g.style.left)||0,t=parseFloat(g.style.top)||60;if(l>w-10||l<-W+4||t>h-10||t<-5){onResize();}},10000);})();`);
+          const origin = this.authOrigin(event.url);
+          if (supportsVaultWindow() && origin !== '' && origin === this.authOrigin(this.credentialServerUrl)) {
+            const webOrigin = new urlParser.URL(event.url).origin;
+            this.safeRun(floatingToolbarScript(false, vaultWindowLabel(), NEW_VAULT_WINDOW_URI, webOrigin));
+          } else {
+            this.safeRun(floatingToolbarScript(false));
+          }
         })
 
         .width('100%')
@@ -691,17 +822,11 @@ struct WebShell {
             .onClick(() => {
               this.returnToLogin();
             })
-          Text('继续等待')
+          Text(this.mainFrameFailed ? '重试连接' : '继续等待')
             .fontSize(13)
             .fontColor('#7A85C4')
             .padding({ top: 6, bottom: 6 })
-            .onClick(() => {
-              // 网络慢的场景：关掉浮层再等一轮（悬浮球若已注入仍可用）
-              this.showRescue = false;
-              this.watchdogTimer = setTimeout(() => {
-                this.showRescue = true;
-              }, 15000);
-            })
+            .onClick(() => { this.resumeRemoteLoad(); })
         }
         .width('78%')
         .padding({ left: 24, right: 24, top: 28, bottom: 26 })
@@ -740,6 +865,10 @@ struct WebShell {
                 event.handler.setWebController(null);
                 return;
               }
+              if (!this.popupShow || ep !== this.popupEpoch) {
+                event.handler.setWebController(null);
+                return;
+              }
               if (isObsidianUri(event.targetUrl)) {
                 // 登录流程以 obsidian:// 回调收尾：不开新窗，直接投递给 Obsidian 并收起弹窗
                 event.handler.setWebController(null);
@@ -754,6 +883,7 @@ struct WebShell {
               this.popupEpoch += 1;
             })
             .onLoadIntercept((event) => {
+              if (!this.popupShow || ep !== this.popupEpoch) { return true; }
               // 重定向回调：弹窗里的页面跳到 obsidian://（OAuth 回调 / 插件协议处理）→ 投递给 Obsidian
               const url = event.data.getRequestUrl();
               if (isObsidianUri(url)) {
@@ -763,6 +893,7 @@ struct WebShell {
               return false;
             })
             .onPageEnd(() => {
+              if (!this.popupShow || ep !== this.popupEpoch) { return; }
               try {
                 const u: string = this.popupCtrl.getUrl();
                 let host: string = u;
@@ -776,6 +907,7 @@ struct WebShell {
               }
             })
             .onWindowExit(() => {
+              if (!this.popupShow || ep !== this.popupEpoch) { return; }
               // 页面 window.close()——OAuth 完成的标准收尾
               this.popupShow = false;
             })
@@ -786,6 +918,23 @@ struct WebShell {
         }, (ep: number) => 'pop' + ep.toString())
       }
 
+    }
+    .width('100%').height('100%')
+  }
+
+  build() {
+    Stack({ alignContent: Alignment.TopEnd }) {
+      this.webContent()
+      if (this.desktopWindow) {
+        DesktopWindowBar({
+          active: this.desktopWindowActive,
+          webEdge: this.webEdge,
+          onReserveChange: (width: number): void => {
+            this.desktopWindowReserve = width;
+            if (this.openDocumentReady) { this.safeRun(desktopWebChrome(width)); }
+          }
+        })
+      }
     }
     .width('100%')
     .height('100%')
@@ -801,8 +950,10 @@ struct WebShell {
       .translate({ x: 320 })
     PageTransitionEnter({ type: RouteType.Pop, duration: 200, curve: Curve.EaseOut })
       .translate({ x: -36 })
-    PageTransitionExit({ type: RouteType.Push, duration: 160, curve: Curve.EaseIn })
-      .translate({ x: -110 })
+    // 卡片小窗压上来时（MiniWindow.enter）：本页立即消失，不做左滑（窗口已变透明，滑动会露出 App 画面）
+    PageTransitionExit({ type: RouteType.Push, duration: this.miniEntering ? 0 : 160, curve: Curve.EaseIn })
+      .translate({ x: this.miniEntering ? 0 : -110 })
+      .opacity(this.miniEntering ? 0 : 1)
     PageTransitionExit({ type: RouteType.Pop, duration: 160, curve: Curve.EaseIn })
       .translate({ x: 320 })
   }

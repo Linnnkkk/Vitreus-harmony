@@ -13,7 +13,7 @@ export class CaptureModeSettings {
         if (rec['mode'] === 'local') { return false; }
       }
     } catch (e) {
-      // 未选择/损坏时回到主模式；空、AI、伺服器入口都按本地处理。
+      // 未选择/损坏时回到主模式；空、AI、服务器入口都按本地处理。
     }
     return StartupPreferences.load(context).lastMode === 'remote';
   }

@@ -5,24 +5,18 @@ const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const fs = require('node:fs');
 const path = require('node:path');
-const source = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/pages/LocalWeb.ets'), 'utf8');
-const readStart = source.indexOf('  private async readClipboardForWeb(');
-assert.notEqual(readStart, -1);
-const readMethod = source.slice(readStart, source.indexOf('\n  private injectObsidianInset(', readStart))
-  .replace('private async readClipboardForWeb(id: number): Promise<void>', 'async function readClipboardForWeb(id)')
-  .replace('(): boolean =>', '() =>')
-  .replace("let text: string = '';", "let text = '';")
-  .replace(' as common.UIAbilityContext', '');
-const safeStart = source.indexOf('  private safeRun(');
-const safeMethod = source.slice(safeStart, source.indexOf('\n  // 网页读剪贴板', safeStart))
-  .replace('private safeRun(js: string): void', 'function safeRun(js)');
-const safeRun = new Function('return (' + safeMethod + ')')();
+const { stripTypeScriptTypes } = require('node:module');
+const source = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/common/LocalNoteBridge.ets'), 'utf8');
+const bridgeSource = stripTypeScriptTypes(source.replace(/^import .*;\n/gm, '').replace(/^export /gm, ''));
 
 function deferred() {
   let resolve;
   const promise = new Promise(r => { resolve = r; });
   return { promise, resolve };
 }
+
+const localWeb = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/pages/LocalWeb.ets'), 'utf8');
+const trustCondition = localWeb.match(/\(url: string\) => (.+\.test\(url\))\);/)[1];
 
 function harness(options = {}) {
   const calls = { permission: 0, data: 0, primary: 0, scripts: [] };
@@ -35,7 +29,7 @@ function harness(options = {}) {
       return { getPrimaryText() { calls.primary++; return options.text ?? 'hello "clipboard"\n'; } };
     }
   };
-  const read = new Function('ensurePermissions', 'pasteboard', 'hilog', 'return (' + readMethod + ')')(
+  const Bridge = new Function('ensurePermissions', 'pasteboard', 'hilog', bridgeSource + '\nreturn LocalNoteBridge;')(
     async () => {
       calls.permission++;
       if (options.permissionError) { throw new Error('permission unavailable'); }
@@ -48,20 +42,21 @@ function harness(options = {}) {
   const page = {
     pageAlive: true,
     localVisible: true,
-    getUIContext: () => ({ getHostContext: () => ({}) }),
     webController: {
       getUrl() {
         if (state.throwUrl) { throw new Error('Web detached'); }
         return state.url;
       },
-      runJavaScript(script) {
+      getLastJavascriptProxyCallingFrameUrl() { return state.frame ?? state.url; },
+      async runJavaScript(script) {
         if (options.scriptError) { throw new Error('Web detached'); }
         calls.scripts.push(script);
       }
-    },
-    safeRun,
-    readClipboardForWeb: read
+    }
   };
+  const trusted = new Function('url', 'return ' + trustCondition);
+  page.bridge = new Bridge({ documentChanged() {} }, page.webController, () => ({}), () => page.pageAlive, trusted);
+  page.readClipboardForWeb = id => page.bridge.readForDocument(id);
   return { page, state, calls };
 }
 
@@ -161,7 +156,7 @@ test('navigation before refill is checked again', async () => {
   const originalGetUrl = h.page.webController.getUrl;
   h.page.webController.getUrl = () => {
     checks++;
-    if (checks === 4) { h.state.url = 'https://evil.test/'; }
+    if (checks === 5) { h.state.url = 'https://evil.test/'; }
     return originalGetUrl();
   };
   await h.page.readClipboardForWeb(1);
@@ -180,4 +175,24 @@ test('one-time pairing secret stays filtered', async () => {
   const h = harness({ text: '{"pairingCode":"test-only","fingerprint":"test-only","deviceId":"test-only"}' });
   await h.page.readClipboardForWeb(4);
   assert.deepEqual(reply(h), { id: 4, text: '' });
+});
+
+
+test('an iframe cannot request the native clipboard', async () => {
+  const h = harness();
+  h.state.frame = 'https://external.test/';
+  h.page.bridge.read(2);
+  await Promise.resolve();
+  assert.equal(h.calls.permission, 0);
+});
+
+test('reloading the same URL cancels the earlier clipboard response', async () => {
+  const permission = deferred();
+  const h = harness({ permission });
+  const pending = h.page.readClipboardForWeb(1);
+  h.page.bridge.documentChanged();
+  permission.resolve(true);
+  await pending;
+  assert.equal(h.calls.data, 0);
+  assert.deepEqual(h.calls.scripts, []);
 });

@@ -24,7 +24,7 @@ export class HomeServiceControl {
       AppStorage.setOrCreate('srvRunning', result.running);
       if (result.running === enabled) { AppStorage.setOrCreate('srvModeEnabled', enabled); }
       if (result.running) { AppStorage.setOrCreate('lanSharePort', result.port); }
-      if (result.running !== enabled) { return '伺服器状态未改变，请进入伺服器模式查看'; }
+      if (result.running !== enabled) { return '服务器状态未改变，请进入服务器模式查看'; }
     } else {
       if (enabled) {
         const status = await AiLanApi.status();

@@ -17,7 +17,7 @@ function method(code, name) {
     .replace(/\bprivate /g, '')
     .replace(/AppStorage\.get<\w+>/g, 'AppStorage.get')
     .replace(/ as (?:common\.UIAbilityContext|Error)/g, '')
-    .replace(/: WebDavConfig \| undefined/g, '')
+    .replace(/: WebDavConfig(?:\[\])?/g, '')
     .replace(/: Promise<(?:void|boolean)>/g, '')
     .replace(/: (?:boolean|number|void)\b/g, '');
 }
@@ -43,7 +43,7 @@ function harness({ vip = true, ready = false, access = true, online = true } = {
     },
     LanShareApi: { status: async () => ({ running: false }), getLanIp: () => online ? '192.0.2.1' : '' },
     BackgroundLease: { reconcile: async () => { calls.lease++; return true; } },
-    WebDavSettings: { load: () => undefined },
+    WebDavSettings: { list: () => [] },
     OpenMarkdown: { parseRequest: () => undefined },
     WebDavMount: { verify: async () => '' }
   };

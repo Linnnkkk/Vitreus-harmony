@@ -5,7 +5,11 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const { stripTypeScriptTypes } = require('node:module');
+const { createHash } = require('node:crypto');
 const pages = path.join(__dirname, '../entry/src/main/ets/pages');
+const runtimeSource = fs.readFileSync(path.join(pages, '../common/WebDavRuntime.ets'), 'utf8');
+const settingsSource = fs.readFileSync(path.join(pages, '../common/WebDavSettings.ets'), 'utf8');
 function method(source, name) {
   const start = source.search(new RegExp(`^  (?:private |static )?(?:async )?${name}\\(`, 'm'));
   assert.notEqual(start, -1, `production method ${name} exists`);
@@ -14,8 +18,8 @@ function method(source, name) {
     .replace(/\bprivate /g, '')
     .replace(/AppStorage\.get<\w+>/g, 'AppStorage.get')
     .replace(/ as (?:common\.UIAbilityContext|Error)/g, '')
-    .replace(/: WebDavConfig \| undefined/g, '')
-    .replace(/: (?:WebDavRuntimeVault|WebDavRuntimeConfig)\b/g, '')
+    .replace(/: WebDavConfig\[\]/g, '')
+    .replace(/: (?:WebDavConfig|PlanCard)\b/g, '')
     .replace(/: (?:Promise<void>|boolean|string|number|void|ReadOptions)\b/g, '')
     .replace(/: Promise<void>/g, '');
 }
@@ -44,20 +48,37 @@ function harness(page, names, overrides = {}) {
     fs: { unlinkSync: () => {}, accessSync: () => false },
     VaultRootSettings: { load: () => ({ version: 1, uri: '' }), activate: async () => '', resetAiGrantsIfRootChanged: () => false },
     QuickCapture: { saveVaultRoot: () => {} }, startNodeServer: () => {}, hapticSelect: () => {},
+    CaptureNode: { inFlight: () => null, adoptRunning: async () => false },
     WebDavSettings: { load: () => undefined },
     WebDavCredentialStore: { load: async () => undefined },
     VipService: { isVip: () => true },
+    LanShareApi: { getLanIp: () => '192.0.2.1' },
     ...overrides
   };
-  ctx.WebDavSettings = { connectionKey: config => JSON.stringify([config.url, config.vaultName, config.credentialId]), needsRestart: () => false, ...ctx.WebDavSettings };
   vm.createContext(ctx);
+  const injectedSettings = ctx.WebDavSettings;
+  ctx.util = { TextEncoder: class { encodeInto(value) { return Buffer.from(value); } } };
+  ctx.cryptoFramework = { createMd: name => {
+    const hash = createHash(name);
+    return { updateSync: ({ data }) => hash.update(data), digestSync: () => ({ data: hash.digest() }) };
+  } };
+  const withoutImports = text => text.replace(/^import .*;\r?\n/gm, '');
+  vm.runInContext(stripTypeScriptTypes(withoutImports(settingsSource).replace('export class', 'globalThis.WebDavSettings = class')), ctx);
+  Object.assign(ctx.WebDavSettings, {
+    list(context) { const config = injectedSettings.load?.(context); return config === undefined ? [] : [config]; },
+    findFromDir(filesDir, vault) { return this.list({ filesDir }).find(config => config.vaultName === vault); },
+    ...injectedSettings
+  });
+  vm.runInContext(stripTypeScriptTypes(withoutImports(runtimeSource).replace('export interface', 'interface')
+    .replace('export class', 'globalThis.WebDavRuntime = class')), ctx);
+  Object.assign(ctx, overrides.WebDavRuntime ? { WebDavRuntime: overrides.WebDavRuntime } : {});
   vm.runInContext(`class Page { ${names.map(n => method(source, n)).join('\n')} }; globalThis.instance = new Page();`, ctx);
   const p = ctx.instance;
   Object.assign(p, {
     pageAlive: true, bgVisible: true, generation: 0, starting: false, startupPending: false, navigationStarted: false,
     readyTimer: -1, importTimer: -1, pollTimer: -1, typeTimer: -1, routeTimer: -1,
     updateNoticeTimer: -1, selectedCard: '', webReady: false, statusPath: '',
-    getUIContext: () => ({ getHostContext: () => ({}) }),
+    getUIContext: () => ({ getHostContext: () => ({}), getPromptAction: () => ({ showToast: () => {} }) }),
     bootLog: () => {}, typeStatus: () => {}, hasObsidianAssets: () => false,
     bundleStale: () => false, reimportPending: () => false,
     firstLocalVaultId: async () => '',
@@ -65,7 +86,7 @@ function harness(page, names, overrides = {}) {
   });
   return { p, state, routes, timers, retired, ctx, fire() { const batch = [...timers.values()]; timers.clear(); for (const fn of batch) fn(); } };
 }
-const nodeMethods = ['showStartupManagement', 'isCurrent', 'clearReadyTimer', 'scheduleReadyPage', 'enterReadyPage', 'retry', 'resumePendingStartup', 'startNode', 'serverAlive', 'onPageShow', 'onPageHide', 'aboutToDisappear'];
+const nodeMethods = ['showStartupManagement', 'isCurrent', 'clearReadyTimer', 'scheduleReadyPage', 'enterReadyPage', 'retry', 'resumePendingStartup', 'useReadyServer', 'startNode', 'serverAlive', 'onPageShow', 'onPageHide', 'aboutToDisappear'];
 const flush = async () => { await new Promise(resolve => setImmediate(resolve)); };
 test('ready timeout is canceled on hide/disappear and stale callback cannot route', async () => {
   for (const lifecycle of ['onPageHide', 'aboutToDisappear']) {
@@ -77,6 +98,60 @@ test('ready timeout is canceled on hide/disappear and stale callback cannot rout
     for (const cb of h.retired) cb();
     await flush(); assert.deepEqual(h.routes, []);
   }
+});
+test('a ready timeout interrupted by hide resumes once on show', async () => {
+  const h = harness('NodeTest', nodeMethods);
+  h.p.scheduleReadyPage(800);
+  h.p.onPageHide();
+  h.p.onPageShow();
+  h.p.onPageShow();
+  const current = h.p.readyTimer;
+  assert.notEqual(current, -1);
+  for (const cb of h.retired) { cb(); }
+  assert.equal(h.p.readyTimer, current);
+  h.fire();
+  await flush();
+  assert.deepEqual(h.routes, ['pages/LocalWeb']);
+});
+test('hiding during service restoration resumes ready routing on show', async () => {
+  const gate = deferred();
+  const h = harness('NodeTest', nodeMethods, { ServiceRestore: { once: () => gate.promise } });
+  const pending = h.p.enterReadyPage();
+  h.p.onPageHide();
+  h.p.onPageShow();
+  gate.resolve();
+  await pending;
+  assert.deepEqual(h.routes, []);
+  h.fire();
+  await flush();
+  assert.deepEqual(h.routes, ['pages/LocalWeb']);
+});
+test('an import received during service restoration selects its destination vault', async () => {
+  const gate = deferred();
+  const restoreStarted = deferred();
+  const h = harness('NodeTest', nodeMethods, {
+    OpenMarkdown: { parseRequest: value => value === 'import' ? { kind: 'local', vault: 'Imported Vault' } : undefined },
+    ServiceRestore: { once: () => { restoreStarted.resolve(); return gate.promise; } }
+  });
+  h.state.bootMode = 'remote';
+  const pending = h.p.enterReadyPage();
+  await restoreStarted.promise;
+  h.state.openRequest = 'import';
+  h.state.bootMode = 'local';
+  gate.resolve();
+  await pending;
+  assert.deepEqual(h.routes, ['pages/LocalWeb']);
+  assert.equal(h.state.webDavLocalVault, 'Imported Vault');
+});
+
+test('route destruction drops an interrupted ready route', async () => {
+  const h = harness('NodeTest', nodeMethods);
+  h.p.scheduleReadyPage(800);
+  h.p.aboutToDisappear();
+  h.p.onPageShow();
+  h.fire();
+  await flush();
+  assert.deepEqual(h.routes, []);
 });
 test('retry wins pending auto timeout; restore and replace happen once', async () => {
   const gate = deferred(); let restores = 0;
@@ -91,11 +166,21 @@ test('restore completion after leaving (even returning) never replaces old targe
   const pending = h.p.enterReadyPage(); h.p.onPageHide(); h.p.pageAlive = true;
   gate.resolve(); await pending; assert.deepEqual(h.routes, []);
 });
-test('failed replace unlocks explicit retry', async () => {
+test('a failed warm route can retry without starting native Node again', async () => {
   let attempts = 0;
-  const h = harness('NodeTest', nodeMethods, { router: { replaceUrl: async () => { if (++attempts === 1) throw Error('router'); } } });
-  await h.p.enterReadyPage(); assert.equal(h.p.navigationStarted, false);
-  await h.p.enterReadyPage(); assert.equal(attempts, 2);
+  let starts = 0;
+  const h = harness('NodeTest', nodeMethods, {
+    router: { replaceUrl: async () => { if (++attempts === 1) throw Error('router'); } },
+    startNodeServer: () => { starts++; }
+  });
+  h.state.ignisReady = true;
+  assert.equal(h.p.webReady, false, 'fresh page instance during warm entry');
+  await h.p.enterReadyPage();
+  assert.equal(h.p.navigationStarted, false);
+  h.p.retry();
+  await flush();
+  assert.equal(attempts, 2);
+  assert.equal(starts, 0);
 });
 test('startNode is single-flight while deployment is pending and clears lock on failure', async () => {
   const gate = deferred(); let deploys = 0, starts = 0;
@@ -314,6 +399,32 @@ for (const [kind, page] of [['srv', 'LanServerPage'], ['ai', 'AiConnectPage']]) 
   });
 }
 
+test('home refreshes service details after a switch and renders the actual URL scheme and port', async () => {
+  const h = harness('ModeSelect', [...modeMethods, 'changeService', 'refreshServices'], {
+    HomeServiceControl: { change: async () => '' },
+    LanShareApi: {
+      status: async () => ({ running: true, port: 12345, tls: true }),
+      getLanIp: () => '192.0.2.1',
+      scheme: tls => tls ? 'https://' : 'http://'
+    },
+    AiLanApi: { status: async () => ({ running: true, pairedClients: 2 }) }
+  });
+  h.state.ignisReady = true;
+  h.state.lanSharePort = 54321;
+  h.p.serviceRevision = 0;
+  h.p.lanAddr = 'http://old:54321';
+  await h.p.changeService('srv', true);
+  await flush();
+  assert.equal(h.p.lanAddr, 'https://192.0.2.1:12345');
+  assert.equal(h.p.pairedClients, 2);
+  h.ctx.LanShareApi.status = async () => ({ running: false, port: 0 });
+  h.ctx.AiLanApi.status = async () => ({ running: false });
+  await h.p.changeService('ai', false);
+  await flush();
+  assert.equal(h.p.lanAddr, '');
+  assert.equal(h.p.pairedClients, -1);
+});
+
 test('configured server entry opens notes directly while first-time entry opens configuration', () => {
   const h = harness('ModeSelect', modeMethods); h.state.serverUrl = 'https://example.test';
   clickCard(h, 'remote'); h.fire(); assert.deepEqual(h.routes, ['pages/Index']);
@@ -327,6 +438,72 @@ for (const first of ['local', 'srv', 'ai', 'remote']) test(`accepted ${first} cl
   assert.equal(h.state.bootMode, first); assert.equal(h.state.appMode, first);
   assert.equal(h.timers.size, 1); h.fire(); assert.equal(h.routes.length, 1);
 });
+test('NodeTest preserves a competing launch and restores services before entering the selected mode', async () => {
+  const root = deferred();
+  const capture = deferred();
+  const calls = [];
+  let capturePending = null;
+  const h = harness('NodeTest', nodeMethods, {
+    CaptureNode: { inFlight: () => capturePending },
+    fs: { unlinkSync: () => calls.push('unlink') },
+    QuickCapture: { saveVaultRoot: () => calls.push('publish') },
+    startNodeServer: () => calls.push('start'),
+    ServiceRestore: { once: async () => calls.push('restore') }
+  });
+  h.state.bootMode = 'ai';
+  h.p.hasObsidianAssets = () => true;
+  h.p.ensureVaultRootAsync = () => root.promise;
+  const start = h.p.startNode();
+  await flush();
+  capturePending = capture.promise;
+  h.state.webDavRuntimeStarted = true;
+  h.state.nodeVaultConfigUri = 'file://winning-root';
+  root.resolve('/losing-root');
+  await flush();
+  assert.deepEqual(calls, []);
+  assert.deepEqual(h.routes, []);
+  h.state.ignisReady = true;
+  capture.resolve(true);
+  await start;
+  assert.equal(h.state.nodeVaultConfigUri, 'file://winning-root');
+  h.fire();
+  await flush();
+  assert.deepEqual(calls, ['restore']);
+  assert.deepEqual(h.routes, ['pages/AiConnectPage']);
+});
+
+test('forced import stays on the import page after adopting an in-flight startup', async () => {
+  const capture = deferred();
+  const h = harness('NodeTest', nodeMethods, { CaptureNode: { inFlight: () => capture.promise } });
+  h.p.forcedImport = true;
+  h.p.hasObsidianAssets = () => true;
+  let status = '';
+  h.p.typeStatus = text => { status = text; };
+  const start = h.p.startNode();
+  h.state.ignisReady = true;
+  capture.resolve(true);
+  await start;
+  assert.equal(h.p.webReady, true);
+  assert.equal(status, '选择新的 Obsidian 安装包导入');
+  assert.equal(h.timers.size, 0);
+  h.p.retry();
+  await flush();
+  assert.deepEqual(h.routes, []);
+});
+
+test('revoked custom vault authorization stops before selecting a fallback or starting Node', async () => {
+  let fallbackCalls = 0;
+  let starts = 0;
+  const h = harness('NodeTest', nodeMethods, {
+    VaultRootSettings: { load: () => ({ version: 1, uri: 'file://selected' }), activate: async () => '' },
+    startNodeServer: () => { starts++; }
+  });
+  h.p.ensureVaultRootAsync = async () => { fallbackCalls++; return '/wrong'; };
+  await h.p.startNode();
+  assert.equal(starts, 0);
+  assert.equal(fallbackCalls, 0);
+});
+
 test('WebDAV credentials are passed only in startup runtime configuration', async () => {
   let args;
   const h = harness('NodeTest', nodeMethods, {
@@ -340,17 +517,74 @@ test('WebDAV credentials are passed only in startup runtime configuration', asyn
   assert.deepEqual(JSON.parse(args[3]), { vaults: [{ id: '远程库', url: 'https://dav.example/dav', username: 'fixture-user', password: 'fixture-password' }] });
 });
 
-test('invalid WebDAV settings do not prevent local server startup', async () => {
+test('invalid WebDAV settings leave both local startup and navigation available', async () => {
   let args;
+  let checks = 0;
   const h = harness('NodeTest', nodeMethods, {
     WebDavSettings: { load: () => { throw Error('invalid configuration'); } },
+    WebDavMount: { verify: async () => { checks++; throw Error('invalid configuration'); } },
     startNodeServer: (...values) => { args = values; }
   });
+  h.p.firstLocalVaultId = async () => 'Local';
   await h.p.startNode();
   assert.deepEqual(JSON.parse(args[3]), { vaults: [] });
+  await h.p.enterReadyPage();
+  assert.equal(checks, 0);
+  assert.equal(h.state.webDavLocalVault, 'Local');
+  assert.equal(h.state.webDavOpenVault, '');
+  assert.deepEqual(h.routes, ['pages/LocalWeb']);
 });
 
-test('non-members cannot start configured WebDAV or read its credentials', async () => {
+test('purchase panel requires an available SKU and subscription consent only for subscriptions', {
+  skip: !fs.existsSync(path.join(pages, 'VipPanelPage.ets'))
+}, () => {
+  const products = { MONTHLY: 'month', YEARLY: 'year', PERMANENT: 'permanent' };
+  const h = harness('VipPanelPage', ['canBuy', 'planDisabled', 'activeSubOf'], { VipProduct: products });
+  Object.assign(h.p, { plans: [{ productId: products.MONTHLY }], selected: products.PERMANENT, agreed: true });
+  assert.equal(h.p.canBuy(), false);
+  h.p.selected = products.MONTHLY;
+  h.p.agreed = false;
+  assert.equal(h.p.canBuy(), false);
+  h.p.agreed = true;
+  assert.equal(h.p.canBuy(), true);
+  h.p.plans.push({ productId: products.PERMANENT });
+  h.p.selected = products.PERMANENT;
+  h.p.agreed = false;
+  assert.equal(h.p.canBuy(), true);
+  h.p.permWatch = true;
+  assert.equal(h.p.canBuy(), false);
+});
+
+test('vault-root settings gate the picker and recheck membership after authorization', async () => {
+  let vip = false;
+  const authorization = deferred();
+  const saved = [];
+  let selected = 0;
+  const h = harness('CaptureSettings', ['selectVaultRoot', 'resetVaultRoot'], {
+    VipService: { isVip: () => vip },
+    picker: { DocumentSelectOptions: class {}, DocumentSelectMode: { FOLDER: 1 },
+      DocumentViewPicker: class { async select() { selected++; return ['file://test']; } } },
+    fileShare: { persistPermission: async () => {} },
+    fs: { accessSync: () => false },
+    VaultRootSettings: { policy: () => [], activate: () => authorization.promise, save: (_, value) => saved.push(value.uri) }
+  });
+  h.p.promptVaultRootRestart = () => {};
+  await h.p.selectVaultRoot();
+  assert.deepEqual(h.routes, ['pages/VipPanelPage']);
+  assert.equal(selected, 0);
+  vip = true;
+  const choosing = h.p.selectVaultRoot();
+  vip = false;
+  authorization.resolve('/test');
+  await choosing;
+  assert.equal(selected, 1);
+  assert.deepEqual(saved, []);
+  h.ctx.DEFAULT_ROOT_LABEL = 'default';
+  h.p.resetVaultRoot();
+  assert.deepEqual(saved, ['']);
+});
+
+test('non-members start the local server without mounting WebDAV or reading its credentials', async () => {
   let args, reads = 0;
   const h = harness('NodeTest', nodeMethods, {
     VipService: { isVip: () => false, restore: async () => ({ ok: true }) },
@@ -360,7 +594,7 @@ test('non-members cannot start configured WebDAV or read its credentials', async
   });
   await h.p.startNode();
   assert.equal(reads, 0);
-  assert.equal(args, undefined);
+  assert.deepEqual(JSON.parse(args[3]), { vaults: [] });
 });
 
 test('restored membership is awaited before passing the remote vault', async () => {
@@ -375,27 +609,62 @@ test('restored membership is awaited before passing the remote vault', async () 
   assert.equal(args, undefined); gate.resolve(); await pending;
   assert.equal(JSON.parse(args[3]).vaults[0].id, 'v');
 });
-test('missing mount blocks navigation and verified mount selects remote library', async () => {
-  const failed = harness('NodeTest', nodeMethods, { WebDavMount: { verify: async () => { throw Error('not mounted'); } } });
-  await failed.p.enterReadyPage(); assert.deepEqual(failed.routes, []);
-  const valid = harness('NodeTest', nodeMethods, {
-    WebDavSettings: { load: () => ({ enabled: true, autoOpenPending: true }) },
-    WebDavMount: { verify: async () => '云端笔记' }
+test('an unavailable remote mount leaves local navigation available and a verified mount auto-opens', async () => {
+  const config = { enabled: true, autoOpenPending: true, vaultName: '云端笔记', url: 'https://example.test/notes', credentialId: 'remote' };
+  const failed = harness('NodeTest', nodeMethods, {
+    WebDavSettings: { list: () => [config] }, WebDavMount: { verify: async () => { throw Error('not mounted'); } }
   });
-  await valid.p.enterReadyPage(); assert.equal(valid.state.webDavOpenVault, '云端笔记');
+  await failed.p.enterReadyPage();
+  assert.equal(failed.state.webDavOpenVault, '');
+  assert.deepEqual(failed.routes, ['pages/LocalWeb']);
+  const valid = harness('NodeTest', nodeMethods, {
+    WebDavSettings: { list: () => [config] }, WebDavMount: { verify: async () => config.vaultName }
+  });
+  valid.state.webDavRuntimeStarted = true;
+  valid.state.webDavRuntimeKey = valid.ctx.WebDavSettings.connectionKey(config);
+  await valid.p.enterReadyPage();
+  assert.equal(valid.state.webDavOpenVault, config.vaultName);
   assert.deepEqual(valid.routes, ['pages/LocalWeb']);
 });
 
-test('deferred connection changes prompt restart before checking a mount from the previous process', async () => {
-  let dialogs = 0; let verifications = 0;
-  const h = harness('NodeTest', nodeMethods, {
-    WebDavSettings: { load: () => ({ enabled: true }), needsRestart: () => true },
-    RestartPrompt: { show: () => { dialogs++; } },
-    WebDavMount: { verify: async () => { verifications++; return 'stale'; } }
+test('a changed WebDAV connection waits for restart without blocking other mounts', async () => {
+  const saved = { enabled: true, autoOpenPending: true, vaultName: 'PARA', url: 'https://new.example/dav/PARA', credentialId: 'new' };
+  const old = { ...saved, url: 'https://old.example/dav/PARA', credentialId: 'old' };
+  const work = { ...saved, vaultName: 'Work', url: 'https://work.example/dav/Work', credentialId: 'work' };
+  const credentialReads = [];
+  const starts = [];
+  const verified = [];
+  const createProcess = () => harness('NodeTest', nodeMethods, {
+    WebDavSettings: { list: () => [saved, work] },
+    WebDavCredentialStore: { load: async id => { credentialReads.push(id); return { user: id, pwd: 'password' }; } },
+    startNodeServer: (_entry, _status, _root, runtime) => starts.push(JSON.parse(runtime)),
+    WebDavMount: { verify: async config => { verified.push(config.vaultName); return config.vaultName; } }
   });
-  await h.p.enterReadyPage();
-  assert.equal(dialogs, 1); assert.equal(verifications, 0); assert.deepEqual(h.routes, []);
-  assert.equal(h.p.navigationStarted, false);
+  const warm = createProcess();
+  warm.state.ignisReady = true;
+  warm.state.webDavRuntimeStarted = true;
+  const settings = warm.ctx.WebDavSettings;
+  warm.state.webDavRuntimeKey = settings.encodeRuntimeKeys([settings.connectionKey(old), settings.connectionKey(work)]);
+  assert.equal(settings.needsRestart({ ...saved, credentialId: old.credentialId }), true, 'address change alone invalidates a same-name mount');
+  await warm.p.enterReadyPage();
+  assert.deepEqual(warm.routes, ['pages/LocalWeb']);
+  assert.deepEqual(verified, ['Work']);
+  assert.equal(warm.state.webDavOpenVault, 'Work');
+  assert.deepEqual(starts, []);
+
+  const cold = createProcess();
+  await cold.p.startNode();
+  assert.deepEqual(credentialReads, ['new', 'work']);
+  assert.deepEqual(starts, [{ vaults: [
+    { id: 'PARA', url: saved.url, username: 'new', password: 'password' },
+    { id: 'Work', url: work.url, username: 'work', password: 'password' }
+  ] }]);
+  assert.equal(cold.ctx.WebDavSettings.runtimeFingerprint('PARA'), settings.fingerprint(saved));
+  assert.equal(cold.ctx.WebDavSettings.runtimeFingerprint('Work'), settings.fingerprint(work));
+  cold.state.ignisReady = true;
+  await cold.p.enterReadyPage();
+  assert.deepEqual(verified, ['Work', 'PARA']);
+  assert.deepEqual(cold.routes, ['pages/LocalWeb']);
 });
 
 test('disabled WebDAV skips remote verification entirely and enters local immediately', async () => {
@@ -412,15 +681,19 @@ test('disabled WebDAV skips remote verification entirely and enters local immedi
   assert.equal(h.state.webDavLocalVault,'Local','stale remembered remote vault must be replaced by the local one');
   assert.deepEqual(h.routes,['pages/LocalWeb']);
 });
-test('missing WebDAV credentials stop native startup instead of falling back', async () => {
-  let starts = 0;
+test('missing WebDAV credentials skip only the affected mount', async () => {
+  let args;
   const h = harness('NodeTest', nodeMethods, {
-    WebDavSettings: { load: () => ({ enabled: true, vaultName: 'v', url: 'https://dav.example', credentialId: 'test1' }) },
-    WebDavCredentialStore: { load: async () => undefined },
-    startNodeServer: () => { starts++; }
+    WebDavSettings: { list: () => [
+      { enabled: true, vaultName: 'Missing', url: 'https://dav.example/Missing', credentialId: 'test1' },
+      { enabled: true, vaultName: 'Available', url: 'https://dav.example/Available', credentialId: 'test2' }
+    ] },
+    WebDavCredentialStore: { load: async id => id === 'test2' ? { user: 'u', pwd: 'p' } : undefined },
+    startNodeServer: (...values) => { args = values; }
   });
   await h.p.startNode();
-  assert.equal(starts, 0);
+  assert.deepEqual(JSON.parse(args[3]).vaults.map(vault => vault.id), ['Available']);
+  assert.equal(h.ctx.WebDavSettings.runtimeFingerprint('Missing'), '');
 });
 
 test('hiding during credential load prevents native startup', async () => {
@@ -491,8 +764,11 @@ test('open request for a local vault pins that vault and enters the local page',
   assert.equal(h.state.webDavOpenVault, '');
 });
 test('open request for the WebDAV vault opens the mounted remote vault', async () => {
-  const h = openHarness({ kind: 'webdav', vault: '', file: 'a.md', at: Date.now() },
-    { WebDavMount: { verify: async () => 'webdav-remote-id' } });
+  const h = openHarness({ kind: 'webdav', vault: 'webdav-remote-id', webDavFingerprint: 'bound', file: 'a.md', at: Date.now() }, {
+    WebDavMount: { verify: async () => 'webdav-remote-id' },
+    WebDavSettings: { list: () => [{ enabled: true, vaultName: 'webdav-remote-id' }], fingerprint: () => 'bound',
+      runtimeMatches: (_, vault, fingerprint) => vault === 'webdav-remote-id' && fingerprint === 'bound' }
+  });
   await h.p.enterReadyPage();
   assert.deepEqual(h.routes, ['pages/LocalWeb']);
   assert.equal(h.state.webDavOpenVault, 'webdav-remote-id');

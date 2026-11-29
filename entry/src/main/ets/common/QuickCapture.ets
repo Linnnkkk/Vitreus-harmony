@@ -49,24 +49,30 @@ export class QuickCapture {
   }
 
   private static createCaptureContextAtWithSettings(context: common.UIAbilityContext, title: string, site: string,
-    capturedAt: number, settings: CapturePathTemplates): CaptureContext {
-    const vault = QuickCapture.resolveVault(context);
+    capturedAt: number, settings: CapturePathTemplates, vaultOverride?: string, strictPath: boolean = false,
+    clipping: boolean = false): CaptureContext {
+    const vault = vaultOverride ?? QuickCapture.resolveVault(context);
     const vaultName = QuickCapture.vaultName(vault);
     const actualTitle = title.trim() !== '' ? title.trim() : '速记';
     const actualSite = site.trim() !== '' ? site.trim() : '无站点';
     let quickPath = 'Inbox.md';
     let quickHeading = '';
+    let quickPathError = '';
     let clipPath = '';
     if (vault !== '' && QuickCapture.isPremiumFeature()) {
       const quickValues = CapturePathTemplate.makeValues(capturedAt, actualTitle, '速记', vaultName);
-      const headingCheck = CapturePathTemplate.validateHeading(settings.quickNoteHeading);
+      const pathTemplate = clipping ? (settings.clipRecordPath ?? settings.quickNotePath) : settings.quickNotePath;
+      const heading = clipping ? (settings.clipRecordHeading ?? settings.quickNoteHeading) : settings.quickNoteHeading;
+      const headingCheck = CapturePathTemplate.validateHeading(heading);
       if (headingCheck.valid) {
-        quickHeading = settings.quickNoteHeading.trim();
+        quickHeading = heading.trim();
       }
-      if (settings.quickNotePath !== '') {
-        const quick = CapturePathTemplate.expand(settings.quickNotePath, quickValues);
+      if (pathTemplate !== '') {
+        const quick = CapturePathTemplate.expand(pathTemplate, quickValues);
         if (quick.valid) {
           quickPath = quick.path;
+        } else if (strictPath) {
+          quickPathError = quick.error;
         }
       }
       if (settings.clipPath !== '') {
@@ -86,23 +92,26 @@ export class QuickCapture {
       site: actualSite,
       quickPath: quickPath,
       quickHeading: quickHeading,
+      quickPathError: quickPathError,
       clipPath: clipPath
     };
   }
 
   // 速记回退和纯文本分享共用的上下文入口，标题严格取正文首个非空行。
   static createQuickCaptureContextAt(context: common.UIAbilityContext, text: string,
-    capturedAt: number): CaptureContext {
-    return QuickCapture.createCaptureContextAt(context, QuickCapture.firstLine(text), '速记', capturedAt);
+    capturedAt: number, settings?: CapturePathTemplates, vaultOverride?: string): CaptureContext {
+    return QuickCapture.createCaptureContextAtWithSettings(context, QuickCapture.firstLine(text), '速记', capturedAt,
+      settings ?? CapturePathSettings.load(context), vaultOverride, settings !== undefined);
   }
 
   // 网页剪藏在抓取完成后才知道标题，但仍沿用抓取开始时传入的时间戳。
   static createClipCaptureContextAt(context: common.UIAbilityContext, title: string, url: string,
-    metadata: ClipMetadata | undefined, capturedAt: number): CaptureContext {
+    metadata: ClipMetadata | undefined, capturedAt: number, vaultOverride?: string): CaptureContext {
     const actualTitle = title.trim() !== '' ? title.trim() : '网页剪藏';
     const site = metadata !== undefined && metadata.site !== '' ? metadata.site :
       CapturePathTemplate.hostFromUrl(url);
-    return QuickCapture.createCaptureContextAt(context, actualTitle, site, capturedAt);
+    return QuickCapture.createCaptureContextAtWithSettings(context, actualTitle, site, capturedAt,
+      CapturePathSettings.load(context), vaultOverride, false, true);
   }
 
   // ── vault 根定位 ──
@@ -429,37 +438,22 @@ export class QuickCapture {
 
   // 使用调用方提供的时间戳，保证模板路径与可见时间来自同一次捕获。
   static appendInboxAt(context: common.UIAbilityContext, text: string, source: string,
-    capturedAt: number, options?: QuickCaptureFormattingOptions): string {
-    const line = QuickCapture.formatEntryAt(text, source, capturedAt, options);
-    if (line === '') {
-      return '';
-    }
-    const capture = QuickCapture.createQuickCaptureContextAt(context, text, capturedAt);
-    if (capture.vault === '') {
-      hilog.warn(DOMAIN, TAG, 'no vault found, skip append');
-      return '';
-    }
-    const target = capture.quickPath;
-    if (QuickCapture.appendLine(capture.vault, target, line, capture.quickHeading)) {
-      return line;
-    }
-    // 自定义目录或目标写入失败时，仍保留旧版可靠落点。
-    if (target !== 'Inbox.md' && QuickCapture.appendLine(capture.vault, 'Inbox.md', line)) {
-      return line;
-    }
-    return '';
+    capturedAt: number, options?: QuickCaptureFormattingOptions, settings?: CapturePathTemplates): string {
+    const capture = QuickCapture.createQuickCaptureContextAt(context, text, capturedAt, settings);
+    return QuickCapture.appendInboxWithContext(capture, text, source, options, settings === undefined);
   }
 
-  // 使用已解析上下文写入速记，供一次分享流水线复用同一份路径快照。
-  static appendInboxWithContext(context: CaptureContext, text: string, source: string): string {
-    const line = QuickCapture.formatEntryAt(text, source, context.capturedAt);
-    if (line === '' || context.vault === '') {
+  // 一次保存始终复用同一份库、路径及时间快照。
+  static appendInboxWithContext(context: CaptureContext, text: string, source: string,
+    options?: QuickCaptureFormattingOptions, allowFallback: boolean = true): string {
+    const line = QuickCapture.formatEntryAt(text, source, context.capturedAt, options);
+    if (line === '' || context.vault === '' || (context.quickPathError ?? '') !== '') {
       return '';
     }
     if (QuickCapture.appendLine(context.vault, context.quickPath, line, context.quickHeading)) {
       return line;
     }
-    if (context.quickPath !== 'Inbox.md' && QuickCapture.appendLine(context.vault, 'Inbox.md', line)) {
+    if (allowFallback && context.quickPath !== 'Inbox.md' && QuickCapture.appendLine(context.vault, 'Inbox.md', line)) {
       return line;
     }
     return '';
@@ -521,15 +515,15 @@ export class QuickCapture {
       QuickCapture.pad2(d.getMinutes()) + QuickCapture.pad2(d.getSeconds());
     const actualTitle = title.trim() !== '' ? title.trim() : '网页剪藏';
     const custom = capture.clipPath;
-    const written = QuickCapture.writeClip(capture.vault, custom, actualTitle, url, body, metadata, stamp);
+    const written = QuickCapture.writeClip(capture.vault, custom, actualTitle, url, body, metadata, stamp, capture.quickPath);
     if (written !== '') {
       return written;
     }
-    return QuickCapture.writeClip(capture.vault, '', actualTitle, url, body, metadata, stamp);
+    return QuickCapture.writeClip(capture.vault, '', actualTitle, url, body, metadata, stamp, capture.quickPath);
   }
 
   private static writeClip(vault: string, relativeTarget: string, title: string, url: string, body: string,
-    metadata: ClipMetadata | undefined, stamp: string): string {
+    metadata: ClipMetadata | undefined, stamp: string, recordPath: string): string {
     let tmp = '';
     try {
       let baseName = relativeTarget;
@@ -549,12 +543,12 @@ export class QuickCapture {
       let name = relWithoutExt;
       let file = vault + '/' + name + '.md';
       let suffix = 2;
-      while (fs.accessSync(file) && suffix <= 50) {
+      while ((name + '.md' === recordPath || fs.accessSync(file)) && suffix <= 50) {
         name = relWithoutExt + ' (' + suffix + ')';
         file = vault + '/' + name + '.md';
         suffix += 1;
       }
-      if (fs.accessSync(file)) {
+      if (name + '.md' === recordPath || fs.accessSync(file)) {
         hilog.error(DOMAIN, TAG, 'saveClip: too many filename collisions');
         return '';
       }
@@ -601,11 +595,11 @@ export class QuickCapture {
     }
   }
 
-  // Inbox 里的剪藏索引行：VIP 有效时跟随速记模板，否则使用旧 Inbox.md。
+  // 剪藏记录使用独立模板，基础模式写入 Inbox.md。
   static appendClipIndex(context: common.UIAbilityContext, noteName: string, url: string): string {
     const capturedAt = Date.now();
     const title = noteName !== '' ? noteName.substring(noteName.lastIndexOf('/') + 1) : '网页剪藏';
-    const capture = QuickCapture.createCaptureContextAt(context, title, CapturePathTemplate.hostFromUrl(url), capturedAt);
+    const capture = QuickCapture.createClipCaptureContextAt(context, title, url, undefined, capturedAt);
     return QuickCapture.appendClipIndexWithContext(capture, noteName, url);
   }
 
@@ -855,6 +849,7 @@ export interface CaptureContext {
   site: string;
   quickPath: string;
   quickHeading: string;
+  quickPathError?: string;
   clipPath: string;
 }
 

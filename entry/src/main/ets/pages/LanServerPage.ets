@@ -1,4 +1,4 @@
-// 伺服器模式主页（VIP）：把手机变成家里的笔记伺服器
+// 服务器模式主页（VIP）：把手机变成家里的笔记服务器
 // 与本地模式悬浮球开关的区别：这里开关持久（srvModeEnabled，冷启动自动恢复直达本页）；
 // 悬浮球开关会话级，App 退出即失效。两入口共用同一 serverB（管理 API 幂等）。
 // 底层：NodeTest 启动链起 Node（serverA 127.0.0.1:6791）→ 本页 fetch 管理 API 起 serverB。
@@ -14,6 +14,7 @@ import { hapticLight, hapticSuccess } from '../common/Haptics';
 import { VipService } from '../common/VipService';
 import { SrvSafetyDialog } from '../common/SrvSafetyDialog';
 import { LanShareApi, LanShareStatus } from '../common/LanShareApi';
+import { PublicShareApi, PublicShareStatus } from '../common/PublicShareApi';
 import { BackgroundLease } from '../common/BackgroundLease';
 import { StartupPreferences } from '../common/StartupPreferences';
 
@@ -38,6 +39,8 @@ struct LanServerPage {
   @State private fingerprint: string = ''; // 运行中证书指纹（供浏览器首次放行时比对）
   @State private runTls: boolean = false; // serverB 实际运行的档位（地址协议以它为准，而非偏好）
 
+  @State private publicEnabled: boolean = false;
+  @State private publicUrl: string = '';
   @State private pageVisible: boolean = false;
   private pageAlive: boolean = false;
   private pageEpoch: number = 0;
@@ -74,7 +77,6 @@ struct LanServerPage {
     }
     this.pollTimer = setInterval(() => {
       if (this.pageAlive && !this.operationBusy) {
-        this.busy = false;
         this.lanIp = LanShareApi.getLanIp();
         this.refreshStatus();
       }
@@ -92,9 +94,11 @@ struct LanServerPage {
     this.pageAlive = true;
     this.pageVisible = true;
     this.busy = this.operationBusy;
+    this.lanIp = LanShareApi.getLanIp();
     if (AppStorage.get<boolean>('ignisReady') !== true) { return; }
+    this.startPoll();
     // 自动续开仅限"点开关→被拦去购买→买成返回"这条链（标志消费制）：
-    // 原条件 VIP+有凭证+未运行 会让任何进入本页都自动开伺服器（用户手动关了却自己亮=状态鬼魅）
+    // 原条件 VIP+有凭证+未运行 会让任何进入本页都自动开服务器（用户手动关了却自己亮=状态鬼魅）
     const pending = AppStorage.get<boolean>('vipPendingEnable') === true;
     AppStorage.setOrCreate('vipPendingEnable', false); // 消费即清，一次生效
     if (pending && VipService.isVip() && !this.running && !this.busy) {
@@ -106,7 +110,6 @@ struct LanServerPage {
       }
     }
     this.refreshStatus();
-    this.startPoll(); // 回页恢复巡检（onHide 已停表，幂等）
   }
 
   onPageHide() {
@@ -134,12 +137,76 @@ struct LanServerPage {
     LanShareApi.status().then((st: LanShareStatus | null) => {
       if (!this.pageAlive || epoch !== this.pageEpoch || seq !== this.statusSeq ||
         revision !== this.operationRevision || this.operationBusy || st === null) { return; }
-      this.running = st.running;
-      this.port = st.port;
-      this.fingerprint = st.tls === true ? st.fingerprint : '';
-      this.runTls = st.tls === true;
+      this.applyStatus(st);
       AppStorage.setOrCreate('srvRunning', st.running);
     }).catch(() => {});
+    PublicShareApi.status().then((st: PublicShareStatus | null) => {
+      if (!this.pageAlive || epoch !== this.pageEpoch || seq !== this.statusSeq ||
+        revision !== this.operationRevision || this.operationBusy || st === null) { return; }
+      this.applyPublicStatus(st);
+    }).catch(() => {});
+  }
+
+  private applyPublicStatus(st: PublicShareStatus): void {
+    this.publicEnabled = st.enabled;
+    this.publicUrl = st.running ? st.url : '';
+  }
+
+  private async setPublicSharing(enable: boolean): Promise<void> {
+    if (!this.pageAlive || this.operationBusy || (enable && (!this.running || !VipService.isVip()))) { return; }
+    const epoch = this.pageEpoch;
+    this.operationBusy = true;
+    this.operationRevision++;
+    this.busy = true;
+    try {
+      const status = enable ? await PublicShareApi.enable() : await PublicShareApi.disable();
+      if (!this.pageAlive || epoch !== this.pageEpoch) { return; }
+      if (status === null) {
+        this.getUIContext().getPromptAction().showToast({ message: '公网操作失败，请稍后重试' });
+        return;
+      }
+      this.applyPublicStatus(status);
+      if (status.error === 'relay-not-configured') {
+        this.getUIContext().getPromptAction().showToast({ message: '公网访问暂不可用' });
+      } else if (status.error === 'relay-unavailable') {
+        this.getUIContext().getPromptAction().showToast({ message: '暂时无法建立公网连接，请稍后重试' });
+      }
+    } catch (error) {
+      if (this.pageAlive && epoch === this.pageEpoch) {
+        this.getUIContext().getPromptAction().showToast({ message: '公网操作失败，请稍后重试' });
+      }
+    } finally {
+      this.finishOperation(epoch);
+    }
+  }
+
+  private copyPublicUrl(): void {
+    if (this.publicUrl === '') { return; }
+    const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, this.publicUrl);
+    pasteboard.getSystemPasteboard().setData(data).then(() => {
+      if (!this.pageAlive) { return; }
+      hapticSuccess();
+      this.getUIContext().getPromptAction().showToast({ message: '已复制公网访问地址' });
+    }).catch(() => {});
+  }
+
+  private applyStatus(st: LanShareStatus): void {
+    this.running = st.running;
+    this.port = st.port;
+    this.runTls = st.running && st.tls === true;
+    this.fingerprint = this.runTls ? st.fingerprint : '';
+    this.tlsOn = this.running ? this.runTls : LanShareApi.tlsPreferred();
+  }
+
+  private finishOperation(epoch: number): void {
+    this.operationBusy = false;
+    this.operationRevision++;
+    if (!this.pageAlive) { return; }
+    this.busy = false;
+    if (epoch !== this.pageEpoch) {
+      this.lanIp = LanShareApi.getLanIp();
+      this.refreshStatus();
+    }
   }
 
   private fullAddr(): string {
@@ -161,20 +228,18 @@ struct LanServerPage {
       return;
     }
     hapticLight();
-    AppStorage.setOrCreate('lanShareTls', on);
-    this.tlsOn = on;
     if (!this.running) {
+      AppStorage.setOrCreate('lanShareTls', on);
+      this.tlsOn = on;
       return;
     }
     const user = AppStorage.get<string>('lanShareUser') ?? '';
     const pass = AppStorage.get<string>('lanSharePass') ?? '';
-    if (user !== '' && pass !== '') {
-      this.getUIContext().getPromptAction().showToast({
-        message: on ? '已切换为加密连接，请用新的 https 地址访问' : '已切换为普通连接，请用新的 http 地址访问',
-        duration: 2600
-      });
-      this.doEnable(user, pass, false);
+    if (user === '' || pass === '' || !VipService.isVip()) {
+      this.getUIContext().getPromptAction().showToast({ message: '切换连接方式需要有效的访问凭证和会员资格' });
+      return;
     }
+    this.doEnable(user, pass, false, on);
   }
 
   // ── 开关 ──
@@ -190,7 +255,7 @@ struct LanServerPage {
   }
 
   private tryEnable(): void {
-    // VIP 门禁：非会员去购买页，并立续开标志（买成返回时 onPageShow 完成开伺服器的原始意图）
+    // VIP 门禁：非会员去购买页，并立续开标志（买成返回时 onPageShow 完成开服务器的原始意图）
     if (!VipService.isVip()) {
       hapticLight();
       AppStorage.setOrCreate('vipPendingEnable', true);
@@ -211,8 +276,10 @@ struct LanServerPage {
     this.doEnable(user, pass);
   }
 
-  private async doEnable(user: string, pass: string, persistIntent: boolean = true): Promise<void> {
+  private async doEnable(user: string, pass: string, persistIntent: boolean = true,
+    requestedTls?: boolean): Promise<void> {
     if (!this.pageAlive || this.operationBusy || !VipService.isVip()) { return; }
+    this.lanIp = LanShareApi.getLanIp();
     if (this.lanIp === '') {
       this.getUIContext().getPromptAction().showToast({ message: '未检测到局域网：请连接 Wi-Fi，或开启移动热点共享给设备', duration: 2500 });
       return;
@@ -225,34 +292,45 @@ struct LanServerPage {
     this.busy = true;
     try {
       const persistPort: number = AppStorage.get<number>('lanSharePort') ?? 0;
-      const st = await LanShareApi.enable(user, pass, persistPort);
+      const st = await LanShareApi.enable(user, pass, persistPort, requestedTls);
       if (st !== null) {
         AppStorage.setOrCreate('srvRunning', st.running);
         if (st.running) {
           AppStorage.setOrCreate('lanSharePort', st.port);
           if (persistIntent) { AppStorage.setOrCreate('srvModeEnabled', true); }
+          if (requestedTls !== undefined && st.tls === requestedTls) {
+            AppStorage.setOrCreate('lanShareTls', requestedTls);
+          }
         }
         BackgroundLease.reconcile(context);
       }
       if (!this.pageAlive || epoch !== this.pageEpoch) { return; }
-      if (st === null || !st.running) {
-        this.getUIContext().getPromptAction().showToast({ message: '开启失败，请重试', duration: 2000 });
+      if (st !== null) { this.applyStatus(st); }
+      if (st === null || !st.running || (requestedTls !== undefined && st.tls !== requestedTls)) {
+        this.getUIContext().getPromptAction().showToast({
+          message: requestedTls === undefined ? '开启失败，请重试' : '连接方式切换未确认，请查看服务器状态后重试',
+          duration: 2000
+        });
         return;
       }
-      this.running = true;
-      this.port = st.port;
-      this.fingerprint = st.tls === true ? st.fingerprint : '';
-      this.runTls = st.tls === true;
-      this.showCredForm = false;
+      if (requestedTls !== undefined) {
+        this.getUIContext().getPromptAction().showToast({
+          message: requestedTls ? '已切换为内网加密，请使用 HTTPS 地址访问' : '已切换为普通连接，请使用 HTTP 地址访问',
+          duration: 2600
+        });
+      } else {
+        this.showCredForm = false;
+      }
       hapticSuccess();
     } catch (e) {
       if (this.pageAlive && epoch === this.pageEpoch) {
-        this.getUIContext().getPromptAction().showToast({ message: '开启失败，请重试', duration: 2000 });
+        this.getUIContext().getPromptAction().showToast({
+          message: requestedTls === undefined ? '开启失败，请重试' : '连接方式切换未确认，请查看服务器状态后重试',
+          duration: 2000
+        });
       }
     } finally {
-      this.operationBusy = false;
-      this.operationRevision++;
-      if (this.pageAlive && epoch === this.pageEpoch) { this.busy = false; }
+      this.finishOperation(epoch);
     }
   }
 
@@ -271,20 +349,18 @@ struct LanServerPage {
         BackgroundLease.reconcile(context);
       }
       if (!this.pageAlive || epoch !== this.pageEpoch) { return; }
-      if (st === null) {
-        this.getUIContext().getPromptAction().showToast({ message: '关闭结果未确认，请刷新后重试', duration: 2000 });
+      if (st !== null) { this.applyStatus(st); }
+      if (st === null || st.running) {
+        this.getUIContext().getPromptAction().showToast({ message: '关闭结果未确认，请稍后重试', duration: 2000 });
         return;
       }
-      this.running = st.running;
       hapticLight();
     } catch (e) {
       if (this.pageAlive && epoch === this.pageEpoch) {
-        this.getUIContext().getPromptAction().showToast({ message: '关闭结果未确认，请刷新后重试', duration: 2000 });
+        this.getUIContext().getPromptAction().showToast({ message: '关闭结果未确认，请稍后重试', duration: 2000 });
       }
     } finally {
-      this.operationBusy = false;
-      this.operationRevision++;
-      if (this.pageAlive && epoch === this.pageEpoch) { this.busy = false; }
+      this.finishOperation(epoch);
     }
   }
 
@@ -307,7 +383,7 @@ struct LanServerPage {
     if (!VipService.isVip()) {
       hapticLight();
       AppStorage.setOrCreate('vipPendingEnable', true);
-      this.getUIContext().getPromptAction().showToast({ message: '凭证已保存，开通会员后自动开启伺服器', duration: 2600 });
+      this.getUIContext().getPromptAction().showToast({ message: '凭证已保存，开通会员后自动开启服务器', duration: 2600 });
       router.pushUrl({ url: 'pages/VipPanelPage' });
       return;
     }
@@ -345,12 +421,12 @@ struct LanServerPage {
       .height('100%')
       .linearGradient({ angle: 160, colors: [['#1E2150', 0], ['#2A2D6E', 0.55], ['#23265C', 1]] })
 
-      // 专属动态背景：信号波纹（伺服器广播语义，区别于主页波浪/登录粒子/验证星野/终端符号雨）
+      // 专属动态背景：信号波纹（服务器广播语义，区别于主页波浪/登录粒子/验证星野/终端符号雨）
       SignalRippleBackground({ visible: true })
 
       Scroll() {
         Column({ space: 16 }) {
-          Text('伺服器模式')
+          Text('服务器模式')
             .fontSize(26)
             .fontWeight(FontWeight.Bold)
             .fontColor('#FFFFFF')
@@ -365,7 +441,7 @@ struct LanServerPage {
               Circle({ width: 12, height: 12 })
                 .fill(this.running ? '#9BE8B4' : '#5A649E')
                 .shadow(this.running ? { radius: 10, color: '#9BE8B4AA' } : { radius: 0, color: 'transparent' })
-              Text(this.running ? '伺服器运行中' : '伺服器已停止')
+              Text(this.running ? '服务器运行中' : '服务器已停止')
                 .fontSize(18)
                 .fontWeight(FontWeight.Medium)
                 .fontColor(this.running ? '#E2E6F8' : '#8F9BD8')
@@ -374,7 +450,7 @@ struct LanServerPage {
             ServiceSwitch({
               isOn: this.running,
               interactive: !this.busy,
-              label: '伺服器',
+              label: '服务器',
               onChange: (value: boolean) => { this.onToggle(value); }
             })
 
@@ -413,6 +489,33 @@ struct LanServerPage {
           .border({ width: 1, color: this.running ? '#4A5498' : 'rgba(255,255,255,0.32)' })
           .alignItems(HorizontalAlign.Center)
 
+          Column({ space: 10 }) {
+            Text('公网访问')
+              .fontSize(14).fontWeight(FontWeight.Medium).fontColor('#E2E6F8')
+            if (this.running && this.publicEnabled) {
+              Text(this.publicUrl !== '' ? this.publicUrl : '正在连接公网…')
+                .fontSize(13).fontColor('#9BE8B4').width('100%')
+              Row({ space: 8 }) {
+                Button('复制公网地址')
+                  .enabled(this.publicUrl !== '')
+                  .onClick(() => { this.copyPublicUrl(); })
+                Button('关闭公网访问')
+                  .enabled(!this.busy)
+                  .onClick(() => { this.setPublicSharing(false); })
+              }
+            } else {
+              Text(this.running ? '通过 HTTPS 链接从外网访问本机笔记。' : '开启上方服务器后，即可通过 HTTPS 链接从外网访问本机笔记。')
+                .fontSize(12).fontColor('#AEB8DF').lineHeight(20)
+              Button('开启公网访问')
+                .enabled(this.running && !this.busy && VipService.isVip())
+                .onClick(() => { this.setPublicSharing(true); })
+            }
+          }
+          .width('86%').padding(16).borderRadius(18)
+          .backgroundColor('rgba(255,255,255,0.04)')
+          .border({ width: 1, color: 'rgba(255,255,255,0.32)' })
+          .alignItems(HorizontalAlign.Start)
+
           ServiceVaultPicker({ kind: 'srv', visible: this.pageVisible })
             .width('86%')
 
@@ -420,7 +523,7 @@ struct LanServerPage {
           Column({ space: 10 }) {
             Row() {
               Column({ space: 3 }) {
-                Text('加密连接（HTTPS）')
+                Text('内网加密（HTTPS）')
                   .fontSize(14)
                   .fontWeight(FontWeight.Medium)
                   .fontColor('#E2E6F8')
@@ -434,14 +537,14 @@ struct LanServerPage {
               ServiceSwitch({
                 isOn: this.tlsOn,
                 interactive: !this.busy,
-                label: '加密连接（HTTPS）',
+                label: '内网加密（HTTPS）',
                 onChange: (value: boolean) => { this.onTlsToggle(value); }
               })
             }
             .width('100%')
 
             if (this.tlsOn) {
-              Text('首次用浏览器打开会提示“连接不安全 / 证书无效”——这是自签证书的正常现象，不是被攻击。点“高级”→“继续访问”即可（iPhone/iPad 的 Safari 选“显示详细信息”→“访问此网站”）。')
+              Text('浏览器首次打开可能会提示证书无效。请先在浏览器的证书详情中比对下方指纹，确认一致后再继续访问。')
                 .fontSize(11)
                 .fontColor('#8F9BD8')
                 .lineHeight(16)
@@ -519,7 +622,7 @@ struct LanServerPage {
                   .height(34)
                   .layoutWeight(1)
                   .onClick(() => { this.showCredForm = false; })
-                Button('保存' + (this.running ? '并重启伺服器' : '并开启'))
+                Button('保存' + (this.running ? '并重启服务器' : '并开启'))
                   .fontSize(13)
                   .fontColor('#FFFFFF')
                   .linearGradient({ angle: 90, colors: [['#7A88E8', 0], ['#5F6BD8', 1]] })

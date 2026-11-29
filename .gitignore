@@ -12,16 +12,21 @@
 **/.test
 /.appanalyzer
 /.claude
+/.dsh
+.DS_Store
+Thumbs.db
 
-# 签名证书文件（绝对不要上传）
+# 本地签名材料与私钥
 *.p12
 *.p7b
+*.pfx
 *.cer
 *.csr
 *.jks
 *.keystore
-# libnode.so 太大（146M），走 Release 附件分发，不进 git
-entry/libs/
+*.key
+# 本地原生运行库：libnode.so.137 与 libvtunnel.so
+/entry/libs/
 agconnect-services.json
 
 # 付费模块闭源：本地保留，不进公开仓库
@@ -65,8 +70,6 @@ docs/T0*.md
 /docs/RELEASE-NOTES-*-draft.md
 
 # Local release preparation notes and unpublished historical drafts
-/docs/DEBUG-v1.4.1.md
-/docs/DEBUG-v1.4.2-*.md
 /tools/__pycache__/
 /docs/RELEASE-v1.1.0-notes.md
 /docs/RELEASE-v1.1.1-notes.md

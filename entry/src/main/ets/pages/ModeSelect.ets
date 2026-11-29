@@ -27,7 +27,7 @@ struct ModeSelect {
   // 卡片按压反馈（spring 物理曲线）
   @State private pressedLocal: boolean = false;
   @StorageLink('aiRunning') private aiRunning: boolean = false;
-  // 伺服器运行状态点（LanServerPage 回写）
+  // 服务器运行状态点（LanServerPage 回写）
   @StorageLink('srvRunning') private srvRunning: boolean = false;
   // 点击选中强调：亮边框+微放大，亮完再跳（点击有"被选中"的回应感）
   @State private selectedCard: string = '';
@@ -78,8 +78,9 @@ struct ModeSelect {
     this.serverConfigured = (AppStorage.get<string>('serverUrl') ?? '').trim() !== '';
     this.remoteVaultLabel = '';
     try {
-      const config = WebDavSettings.load(context);
-      if (config !== undefined && config.enabled) { this.remoteVaultLabel = config.vaultName; }
+      const enabled = WebDavSettings.list(context).filter((config) => config.enabled);
+      if (enabled.length === 1) { this.remoteVaultLabel = enabled[0].vaultName; }
+      if (enabled.length > 1) { this.remoteVaultLabel = enabled.length.toString() + ' 个远程库'; }
     } catch (e) { /* 配置错误交给配置页处理，不阻塞主页。 */ }
     this.noticeFilesDir = (this.getUIContext().getHostContext() as common.UIAbilityContext).filesDir;
     if (!NoticeState.isSeen(this.noticeFilesDir, this.updateNoticeId)) {
@@ -155,15 +156,16 @@ struct ModeSelect {
     if (this.serviceBusy || AppStorage.get<boolean>('ignisReady') !== true) { return; }
     const epoch = this.generation;
     const revision = this.serviceRevision;
-    const srv = await LanShareApi.status();
+    const aiStatus = AiLanApi.status().catch(() => null);
+    const srv = await LanShareApi.status().catch(() => null);
     if (!this.pageAlive || epoch !== this.generation || revision !== this.serviceRevision || this.serviceBusy) { return; }
     if (srv !== null) {
       AppStorage.setOrCreate('srvRunning', srv.running);
       const ip = LanShareApi.getLanIp();
-      const port = srv.port > 0 ? srv.port : (AppStorage.get<number>('lanSharePort') ?? 0);
-      this.lanAddr = srv.running && ip !== '' && port > 0 ? ip + ':' + port : '';
+      this.lanAddr = srv.running && ip !== '' && srv.port > 0
+        ? LanShareApi.scheme(srv.tls === true) + ip + ':' + srv.port : '';
     }
-    const ai = await AiLanApi.status();
+    const ai = await aiStatus;
     if (!this.pageAlive || epoch !== this.generation || revision !== this.serviceRevision || this.serviceBusy) { return; }
     if (ai !== null) {
       AppStorage.setOrCreate('aiRunning', ai.running);
@@ -175,6 +177,7 @@ struct ModeSelect {
     if (!this.pageAlive || this.serviceBusy || this.selectedCard !== '') { return; }
     this.serviceBusy = true;
     this.serviceRevision++;
+    if (kind === 'srv') { this.lanAddr = ''; } else { this.pairedClients = -1; }
     const epoch = this.generation;
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
     try {
@@ -200,6 +203,7 @@ struct ModeSelect {
       }
     } finally {
       this.serviceBusy = false;
+      if (this.pageAlive && this.selectedCard === '') { this.refreshServices(); }
     }
   }
 
@@ -322,7 +326,7 @@ struct ModeSelect {
                   Button({ type: ButtonType.Normal, stateEffect: false }) {
                     Column({ space: 6 }) {
                       Row({ space: 6 }) {
-                        Text('伺服器模式').fontSize(16).fontWeight(FontWeight.Medium).fontColor(Theme.TEXT_PRIMARY)
+                        Text('服务器模式').fontSize(16).fontWeight(FontWeight.Medium).fontColor(Theme.TEXT_PRIMARY)
                       }.width('100%')
                       Text(this.srvRunning
                         ? (this.lanAddr !== '' ? '已开启 · ' + this.lanAddr : '已开启 · 同一局域网内可访问')
@@ -337,7 +341,7 @@ struct ModeSelect {
                       this.selectCard('srv', 'srv', 'pages/LanServerPage');
                     })
                   ServiceSwitch({ isOn: this.srvRunning, interactive: !this.serviceBusy && this.selectedCard === '',
-                    label: '伺服器模式', onChange: (value: boolean) => { this.changeService('srv', value); } })
+                    label: '服务器模式', onChange: (value: boolean) => { this.changeService('srv', value); } })
                 }.width('100%').alignItems(VerticalAlign.Center).padding({ left: 20, right: 20, top: 12, bottom: 12 })
                 Divider().color('rgba(255,255,255,0.12)').width('88%')
                 Row({ space: 16 }) {
@@ -372,7 +376,7 @@ struct ModeSelect {
 
           if (this.t3) {
             Row({ space: 10 }) {
-              this.entryPill('其他配置', false, () => { router.pushUrl({ url: 'pages/CaptureSettings' }); })
+              this.entryPill('设置', false, () => { router.pushUrl({ url: 'pages/CaptureSettings' }); })
               this.entryPill('会员', this.isVipNow, () => { router.pushUrl({ url: 'pages/VipPanelPage' }); })
               this.entryPill('关于', false, () => { router.pushUrl({ url: 'pages/About' }); })
             }.width('100%').justifyContent(FlexAlign.Center).transition(this.enterFx())

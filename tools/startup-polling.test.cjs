@@ -55,7 +55,7 @@ function fixture() {
     clearInterval: id => calls.clears.push(id),
     AppStorage: { setOrCreate: (key, value) => storage.set(key, value), get: key => storage.get(key) },
     util: { TextDecoder: class { decodeToString(bytes) { return Buffer.from(bytes).toString('utf8'); } } },
-    getContext: () => ({}),
+    getContext: () => ({ filesDir: "/app" }),
     QuickCapture: { saveVaultRoot: (ctx, root) => calls.savedRoots.push(root) },
     webview: { WebviewController: { prepareForPageLoad: (...args) => calls.prepares.push(args) } }
   };
@@ -201,4 +201,15 @@ test('forced import (change component package) stays on the import page after a 
   assert.equal(f.storage.get('ignisReady'), true);
   assert.deepEqual(f.calls.routes, []);
   assert.equal(f.calls.statuses.at(-1), '选择新的 Obsidian 安装包导入');
+});
+
+
+test('file location follows the native sandbox fallback instead of an inaccessible Download root', () => {
+  const f = fixture();
+  f.storage.set('vaultRootPath', '/storage/Users/currentUser/Download/com.vitreus.app');
+  f.page.startPolling('/status');
+  f.content('[cpp] vault root -> sandbox (native probe FAILED on Download)\n[ignis] Server running\n');
+  f.poll();
+  assert.deepEqual(f.calls.savedRoots, ['/app/vaults']);
+  assert.equal(f.storage.get('ignisReady'), true);
 });

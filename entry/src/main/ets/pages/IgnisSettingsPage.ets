@@ -26,6 +26,7 @@ struct IgnisSettingsPage {
   private remoteEditEpoch: number = 0;
   private pageAlive: boolean = false;
   @State private credentialLoading: boolean = false;
+  @State private credentialLoadFailed: boolean = false;
   private credentialLoadEditEpoch: number = 0;
   private resumeCredentialLoad: boolean = false;
   private resumeCredentialEditEpoch: number = 0;
@@ -80,17 +81,22 @@ struct IgnisSettingsPage {
     const edited = this.remoteEditEpoch;
     this.credentialLoadEditEpoch = edited;
     this.credentialLoading = false;
+    this.credentialLoadFailed = false;
     if (server === '') { return; }
     this.credentialLoading = true;
     try {
-      const cred: RemoteCredential | undefined = await RemoteCredentialStore.load(server);
+      const cred: RemoteCredential | undefined = await RemoteCredentialStore.load(server, true);
       if (!this.pageAlive || !this.remoteExpanded || epoch !== this.remoteLoadEpoch ||
         edited !== this.remoteEditEpoch || server !== this.remoteServer.trim().replace(/\/+$/, '') ||
         cred === undefined) { return; }
       this.remoteUser = cred.user;
       this.remotePwd = cred.pwd;
     } catch (e) {
-      // 读不到就让用户手填
+      if (this.pageAlive && this.remoteExpanded && epoch === this.remoteLoadEpoch &&
+        edited === this.remoteEditEpoch && server === this.remoteServer.trim().replace(/\/+$/, '')) {
+        this.credentialLoadFailed = true;
+        this.error = '无法读取已保存的账号密码，请手动填写后保存';
+      }
     } finally {
       if (this.pageAlive && epoch === this.remoteLoadEpoch) { this.credentialLoading = false; }
     }
@@ -98,6 +104,8 @@ struct IgnisSettingsPage {
 
   private remoteEdited(): void {
     this.remoteEditEpoch++;
+    this.credentialLoadFailed = false;
+    this.credentialLoading = false;
     this.error = '';
     this.saved = '';
   }
@@ -143,10 +151,9 @@ struct IgnisSettingsPage {
   }
 
   private async saveRemote(connect: boolean = false): Promise<void> {
-    if (this.remoteSaving || this.credentialLoading) { return; }
-    const server = this.remoteServer.trim().replace(/\/+$/, '');
-    if (!/^https?:\/\/(?:\[[0-9a-f:]+\]|[^/:?#@]+)(?::\d{1,5})?(?:\/[^?#]*)?$/i.test(server) ||
-      /[\s\\]/.test(server)) {
+    if (this.remoteSaving || this.credentialLoading || this.credentialLoadFailed) { return; }
+    const server = RemoteServerSettings.normalizeAddress(this.remoteServer);
+    if (server === '') {
       this.error = '请填写有效的 HTTP(S) 地址，不含账号、查询参数或片段';
       return;
     }
@@ -243,13 +250,13 @@ struct IgnisSettingsPage {
               Button(this.remoteSaving ? '处理中…' : '保存并连接')
                 .width('100%').height(48).backgroundColor(Theme.ACCENT_DEEP)
                 .fontColor(Theme.TEXT_PRIMARY).borderRadius(Theme.R_CONTROL)
-                .enabled(!this.remoteSaving && !this.credentialLoading)
+                .enabled(!this.remoteSaving && !this.credentialLoading && !this.credentialLoadFailed)
                 .onClick(() => { hapticLight(); this.saveRemote(true); })
               Button(this.remoteSaving ? '保存中…' : '只保存配置')
                 .width('100%').height(44)
                 .backgroundColor(Theme.ACCENT_DEEP)
                 .fontColor(Theme.TEXT_PRIMARY).borderRadius(Theme.R_CONTROL)
-                .enabled(!this.remoteSaving && !this.credentialLoading)
+                .enabled(!this.remoteSaving && !this.credentialLoading && !this.credentialLoadFailed)
                 .onClick(() => {
                   hapticLight();
                   this.saveRemote();

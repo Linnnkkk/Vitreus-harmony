@@ -8,7 +8,9 @@ Upstream build-info is deliberately retained: this is a local bundle patch.
 import argparse
 import copy
 import io
+import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import zipfile
 
 MEMBER = 'apps/ignis-server/server/index.js'
@@ -95,10 +97,15 @@ def main():
             for info in src.infolist():
                 if info.filename != MEMBER:
                     assert src.read(info) == verify.read(info.filename), info.filename
-        # All validation finishes before replacing the authorized archive file.
-        args.archive.write_bytes(updated)
+        # Stage beside the archive so an interrupted write cannot corrupt the deployed bundle.
+        target = args.archive.resolve(strict=True)
+        with TemporaryDirectory(prefix='.ignis-proxy-', dir=target.parent) as staging:
+            candidate = Path(staging) / target.name
+            candidate.write_bytes(updated)
+            candidate.chmod(target.stat().st_mode & 0o777)
+            os.replace(candidate, target)
         print('PATCHED: only ' + MEMBER + '; all other members preserved')
-        print('ACTION: separately bump NodeTest IGNIS_BUNDLE_VER before deployment')
+        print('ACTION: separately bump IGNIS_BUNDLE_VER in common/IgnisBundle.ets before deployment')
 
 
 if __name__ == '__main__':

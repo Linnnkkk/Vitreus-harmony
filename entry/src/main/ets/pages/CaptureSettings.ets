@@ -14,7 +14,7 @@ import { StartupPreferences } from '../common/StartupPreferences';
 import { VaultRootSettings } from '../common/VaultRootSettings';
 
 const DEFAULT_ROOT_LABEL: string = '默认位置（Download/com.vitreus.app）';
-const RESTART_HINT: string = '已保存。请从后台完全退出 Vitreus 再重新打开，新位置才会生效。';
+const RESTART_HINT: string = '笔记库位置已保存，重启 Vitreus 后生效。';
 
 @Entry
 @Component
@@ -24,17 +24,18 @@ struct CaptureSettings {
   @State private vaultRootCustom: boolean = false;
   @State private vaultRootLabel: string = DEFAULT_ROOT_LABEL;
   @State private rememberMode: boolean = true;
-  @State private quickPath: string = '';
-  @State private quickHeading: string = '';
   @State private clipPath: string = '';
+  @State private clipRecordPath: string = '';
+  @State private clipRecordHeading: string = '';
   @State private error: string = '';
   @State private saved: string = '';
   @State private vip: boolean = false;
   @State private previewAt: number = Date.now();
-  @State private activeField: string = 'quick';
+  @State private activeField: string = '';
   @State private openStartup: boolean = false;
   @State private openVault: boolean = false;
   @State private openCapture: boolean = false;
+  @State private openCards: boolean = false;
   private pageAlive: boolean = false;
   private previewVaultName: string = 'vault';
   private readonly variables: string[] = ['{{年}}', '{{月}}', '{{日}}', '{{今天}}', '{{星期}}', '{{周几}}', '{{时间}}', '{{标题}}', '{{站点}}', '{{库名}}'];
@@ -99,10 +100,14 @@ struct CaptureSettings {
         this.vaultRootResult = '这个文件夹本身就是一个库。请选择它的上一级文件夹，库会作为其中的子文件夹出现。';
         return;
       }
+      if (!this.pageAlive || !VipService.isVip()) {
+        this.vip = VipService.isVip();
+        return;
+      }
       VaultRootSettings.save(context, { version: 1, uri: selected[0] });
       this.vaultRootCustom = true;
       this.vaultRootLabel = CaptureSettings.rootLabel(path);
-      this.vaultRootResult = RESTART_HINT;
+      this.promptVaultRootRestart(context);
     } catch (e) {
       this.vaultRootResult = '没有更换成功，原位置未改变。请重新选择一个可读写的文件夹。';
     } finally { this.vaultRootBusy = false; }
@@ -114,8 +119,34 @@ struct CaptureSettings {
       VaultRootSettings.save(context, { version: 1, uri: '' });
       this.vaultRootCustom = false;
       this.vaultRootLabel = DEFAULT_ROOT_LABEL;
-      this.vaultRootResult = RESTART_HINT;
+      this.promptVaultRootRestart(context);
     } catch (e) { this.vaultRootResult = '保存失败，原位置未改变，请重试。'; }
+  }
+
+  private promptVaultRootRestart(context: common.UIAbilityContext): void {
+    this.vaultRootResult = RESTART_HINT;
+    PersistentStorage.persistProp('lastPresentedVaultRootUri', '');
+    AppStorage.setOrCreate('lastPresentedVaultRootUri', 'pending');
+    if (!this.pageAlive) { return; }
+    AlertDialog.show({
+      title: '笔记库位置已保存',
+      message: '重启 Vitreus 后使用新位置。',
+      alignment: DialogAlignment.Center,
+      primaryButton: { value: '稍后', action: () => {} },
+      secondaryButton: {
+        value: '立即重启',
+        action: () => {
+          try {
+            context.getApplicationContext().restartApp({
+              bundleName: context.abilityInfo.bundleName,
+              abilityName: 'EntryAbility'
+            });
+          } catch (e) {
+            this.vaultRootResult = '位置已保存，自动重启失败。请在系统应用设置中强行停止 Vitreus 后重新打开。';
+          }
+        }
+      }
+    });
   }
 
   private refreshPreviewVault(): void {
@@ -144,9 +175,9 @@ struct CaptureSettings {
     this.loadVaultRoot(context);
     const settings = CapturePathSettings.load(context);
     this.refreshPreviewVault();
-    this.quickPath = settings.quickNotePath;
-    this.quickHeading = settings.quickNoteHeading;
     this.clipPath = settings.clipPath;
+    this.clipRecordPath = settings.clipRecordPath ?? '';
+    this.clipRecordHeading = settings.clipRecordHeading ?? '';
     this.vip = VipService.isVip();
   }
 
@@ -158,40 +189,44 @@ struct CaptureSettings {
       this.error = '自定义存储规则是会员功能';
       return;
     }
-    const quick = CapturePathTemplate.validateTemplate(this.quickPath);
-    if (!quick.empty && !quick.valid) {
-      this.error = '速记路径：' + quick.error;
-      return;
-    }
-    const heading = CapturePathTemplate.validateHeading(this.quickHeading);
-    if (!heading.empty && !heading.valid) {
-      this.error = '速记标题：' + heading.error;
-      return;
-    }
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const previous = CapturePathSettings.load(context);
     const clip = CapturePathTemplate.validateTemplate(this.clipPath);
     if (!clip.empty && !clip.valid) {
       this.error = '剪藏路径：' + clip.error;
       return;
     }
-    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const record = CapturePathTemplate.validateTemplate(this.clipRecordPath);
+    if (!record.empty && !record.valid) {
+      this.error = '剪藏记录路径：' + record.error;
+      return;
+    }
+    const heading = CapturePathTemplate.validateHeading(this.clipRecordHeading);
+    if (!heading.empty && !heading.valid) {
+      this.error = '剪藏记录标题：' + heading.error;
+      return;
+    }
     const vault = QuickCapture.resolveVault(context);
     const vaultName = QuickCapture.vaultName(vault);
     const shownVault = vaultName !== '' ? vaultName : 'vault';
     const values: CaptureTemplateValues = CapturePathTemplate.makeValues(
       Date.now(), '示例标题', 'example.com', shownVault);
-    if (!quick.empty && !CapturePathTemplate.expand(this.quickPath, values).valid) {
-      this.error = '速记路径展开后无效';
-      return;
-    }
     if (!clip.empty && !CapturePathTemplate.expand(this.clipPath, values).valid) {
       this.error = '剪藏路径展开后无效';
       return;
     }
+    if (!record.empty && !CapturePathTemplate.expand(this.clipRecordPath, CapturePathTemplate.makeValues(
+      this.previewAt, '示例网页标题', '速记', this.previewVaultName)).valid) {
+      this.error = '剪藏记录路径展开后无效';
+      return;
+    }
     const templates: CapturePathTemplates = {
       version: 1,
-      quickNotePath: this.quickPath.trim(),
-      quickNoteHeading: this.quickHeading.trim(),
-      clipPath: this.clipPath.trim()
+      quickNotePath: previous.quickNotePath,
+      quickNoteHeading: previous.quickNoteHeading,
+      clipPath: this.clipPath.trim(),
+      clipRecordPath: this.clipRecordPath.trim(),
+      clipRecordHeading: this.clipRecordHeading.trim()
     };
     if (!CapturePathSettings.save(context, templates)) {
       this.error = '保存失败，请重试';
@@ -199,21 +234,23 @@ struct CaptureSettings {
     }
     const stored = CapturePathSettings.load(context);
     if (stored.quickNotePath !== templates.quickNotePath ||
-      stored.quickNoteHeading !== templates.quickNoteHeading || stored.clipPath !== templates.clipPath) {
+      stored.quickNoteHeading !== templates.quickNoteHeading || stored.clipPath !== templates.clipPath ||
+      stored.clipRecordPath !== templates.clipRecordPath || stored.clipRecordHeading !== templates.clipRecordHeading) {
       this.error = '保存后校验失败，请重试；当前编辑内容已保留';
       return;
     }
-    this.quickPath = stored.quickNotePath;
-    this.quickHeading = stored.quickNoteHeading;
     this.clipPath = stored.clipPath;
-    this.saved = '全部规则已保存并校验（速记路径、速记标题、剪藏路径）';
+    this.clipRecordPath = stored.clipRecordPath ?? '';
+    this.clipRecordHeading = stored.clipRecordHeading ?? '';
+    this.saved = '网页剪藏规则已保存';
   }
 
   private reset(): void {
-    this.quickPath = '';
-    this.quickHeading = '';
     this.clipPath = '';
-    this.save();
+    this.clipRecordPath = '';
+    this.clipRecordHeading = '';
+    this.error = '';
+    this.saved = '已填入默认规则，保存后生效';
   }
 
   private previewPath(template: string, title: string, site: string, isClip: boolean): string {
@@ -248,15 +285,10 @@ struct CaptureSettings {
     hapticLight();
     switch (preset) {
       case 'date':
-        this.quickPath = '速记/{{今天}}.md';
         this.clipPath = '剪藏/{{年}}/{{标题}}.md';
         break;
       case 'site':
         this.clipPath = '剪藏/{{站点}}/{{标题}}.md';
-        break;
-      case 'diary':
-        this.quickPath = '日记/{{今天}}.md';
-        this.quickHeading = '## 速记';
         break;
       default:
         return;
@@ -384,6 +416,20 @@ struct CaptureSettings {
     })
   }
 
+
+  @Builder
+  cardGuide(title: string, summary: string, options: string) {
+    Column({ space: 5 }) {
+      this.sectionCard(title, summary)
+      Text('长按这张卡片 → 编辑，可' + options)
+        .fontSize(Theme.FS_FOOT)
+        .fontColor(Theme.TEXT_TERTIARY)
+        .lineHeight(19)
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+  }
+
   pageTransition() {
     PageTransitionEnter({ type: RouteType.Push, duration: 200, curve: Curve.EaseOut })
       .translate({ x: 320 })
@@ -408,7 +454,7 @@ struct CaptureSettings {
 
       Column({ space: 14 }) {
         Row() {
-          Text('其他配置').fontSize(Theme.FS_TITLE).fontWeight(FontWeight.Bold).fontColor(Theme.TEXT_PRIMARY)
+          Text('设置').fontSize(Theme.FS_TITLE).fontWeight(FontWeight.Bold).fontColor(Theme.TEXT_PRIMARY)
         }.width('100%').padding({ left: 58 }).height(44)
 
         Scroll() {
@@ -531,9 +577,35 @@ struct CaptureSettings {
               }
             }.groupCard()
 
-            // ── 速记与剪藏 ──
             Column() {
-              this.groupRow('速记与剪藏', '保存位置、归档方式与路径变量', this.openCapture,
+              this.groupRow('卡片', '显示卡片、命令卡片与常用快捷操作', this.openCards,
+                () => { hapticLight(); this.openCards = !this.openCards; })
+              if (this.openCards) {
+                this.groupDivider()
+                Column({ space: 14 }) {
+                  Text('添加卡片：长按桌面空白处 → 服务卡片 → Vitreus，选择要添加的卡片。')
+                    .fontSize(Theme.FS_FOOT).fontColor(Theme.TEXT_SECONDARY).lineHeight(19)
+                    .width('100%')
+                  this.cardGuide('显示卡片', '会员可在桌面显示笔记，按日期自动切换，并打开 Obsidian 小窗。',
+                    '选择笔记、显示方式和打开方式')
+                  this.groupDivider()
+                  this.cardGuide('命令卡片', '点击即可执行选定的 Obsidian 命令（会员）。', '选择笔记库和命令')
+                  this.groupDivider()
+                  this.cardGuide('日记', '打开或创建当天的日记。', '选择笔记库，并为新建日记选用模板（会员）')
+                  this.cardGuide('新建笔记', '在指定笔记库新建笔记。', '选择笔记库、命名方式和模板（模板为会员功能）')
+                  this.cardGuide('搜索', '打开 Obsidian 搜索。', '设置笔记库和常用搜索词')
+                  this.cardGuide('速记卡片', '基础速记免费。会员可为每张卡片设置名称、保存路径、追加标题和模板。',
+                    '设置这一张卡片的保存规则')
+                }
+                .width('100%')
+                .padding({ left: 18, right: 18, top: 16, bottom: 18 })
+                .alignItems(HorizontalAlign.Start)
+              }
+            }.groupCard()
+
+            // ── 网页剪藏 ──
+            Column() {
+              this.groupRow('网页剪藏', '保存位置、归档方式与路径变量', this.openCapture,
                 () => { hapticLight(); this.openCapture = !this.openCapture; })
               if (this.openCapture) {
                 Column({ space: 0 }) {
@@ -556,39 +628,7 @@ struct CaptureSettings {
                       Text('常用方案').fontSize(Theme.FS_FOOT).fontColor(Theme.TEXT_TERTIARY)
                       Flex({ wrap: FlexWrap.Wrap }) {
                         this.presetChip('按日期归档', 'date')
-                        this.presetChip('剪藏按站点', 'site')
-                        this.presetChip('写进日记', 'diary')
-                      }
-                    }.width('100%').alignItems(HorizontalAlign.Start)
-
-                    Column({ space: 8 }) {
-                      this.sectionCard('速记保存规则', '追加到哪个文件、哪个标题下')
-                      Text('速记文件路径').fontSize(Theme.FS_FOOT).fontColor(Theme.TEXT_SECONDARY)
-                      TextInput({ placeholder: '速记/{{今天}}.md', text: $$this.quickPath })
-                        .ruleInputStyle()
-                        .fontColor(Theme.TEXT_PRIMARY)
-                        .placeholderColor(Theme.TEXT_SECONDARY)
-                        .border({ width: 1, color: this.activeField === 'quick' ? Theme.ACCENT : Theme.CONFIG_BORDER })
-                        .onEditChange((editing: boolean) => {
-                          if (editing) {
-                            this.activeField = 'quick';
-                          }
-                        })
-                        .onChange(() => { this.edited(); })
-                      Text('速记追加标题（可选，不支持变量）').fontSize(Theme.FS_FOOT).fontColor(Theme.TEXT_SECONDARY)
-                      TextInput({ placeholder: '## 收件箱', text: $$this.quickHeading })
-                        .ruleInputStyle()
-                        .fontColor(Theme.TEXT_PRIMARY)
-                        .placeholderColor(Theme.TEXT_SECONDARY)
-                        .border({ width: 1, color: this.activeField === 'heading' ? Theme.ACCENT : Theme.CONFIG_BORDER })
-                        .onEditChange((editing: boolean) => {
-                          if (editing) { this.activeField = 'heading'; }
-                        })
-                        .onChange(() => { this.edited(); })
-                      this.crumbs(this.quickPath, '示例标题', '速记', false)
-                      if (this.quickHeading.trim() !== '') {
-                        Text('追加到标题 ' + this.quickHeading.trim() + ' 下；标题不存在时补到文件末尾')
-                          .fontSize(Theme.FS_FOOT).fontColor(Theme.TEXT_TERTIARY).lineHeight(17)
+                         this.presetChip('按站点归档', 'site')
                       }
                     }.width('100%').alignItems(HorizontalAlign.Start)
 
@@ -610,8 +650,39 @@ struct CaptureSettings {
                     }.width('100%').alignItems(HorizontalAlign.Start)
 
                     Column({ space: 8 }) {
+                      this.sectionCard('剪藏记录', '将网页链接追加到指定笔记')
+                      Text('剪藏记录路径').fontSize(Theme.FS_FOOT).fontColor(Theme.TEXT_SECONDARY)
+                      TextInput({ placeholder: '留空使用 Inbox.md', text: $$this.clipRecordPath })
+                        .ruleInputStyle()
+                        .fontColor(Theme.TEXT_PRIMARY)
+                        .placeholderColor(Theme.TEXT_SECONDARY)
+                        .border({ width: 1, color: this.activeField === 'clipRecordPath' ? Theme.ACCENT : Theme.CONFIG_BORDER })
+                        .onEditChange((editing: boolean) => {
+                          if (editing) {
+                            this.activeField = 'clipRecordPath';
+                          }
+                        })
+                        .onChange(() => { this.edited(); })
+                      this.crumbs(this.clipRecordPath, '示例网页标题', '速记', false)
+                      Text('剪藏记录追加标题').fontSize(Theme.FS_FOOT).fontColor(Theme.TEXT_SECONDARY)
+                      TextInput({ placeholder: '例如 ## 网页剪藏', text: $$this.clipRecordHeading })
+                        .ruleInputStyle()
+                        .fontColor(Theme.TEXT_PRIMARY)
+                        .placeholderColor(Theme.TEXT_SECONDARY)
+                        .border({ width: 1, color: this.activeField === 'clipRecordHeading' ? Theme.ACCENT : Theme.CONFIG_BORDER })
+                        .onEditChange((editing: boolean) => {
+                          if (editing) {
+                            this.activeField = 'clipRecordHeading';
+                          }
+                        })
+                        .onChange(() => { this.edited(); })
+                      Text('标题留空时直接追加到文件末尾，不使用标题。为兼容旧路径，记录路径中的 {{站点}} 展开为「速记」。')
+                        .fontSize(Theme.FS_FOOT).fontColor(Theme.TEXT_TERTIARY).lineHeight(17).width('100%')
+                    }.width('100%').alignItems(HorizontalAlign.Start)
+
+                    Column({ space: 8 }) {
                       Text('支持的变量').fontSize(Theme.FS_BODY).fontWeight(FontWeight.Medium).fontColor(Theme.TEXT_PRIMARY)
-                      Text('点击变量复制，再粘贴到路径输入框；速记标题不支持变量。')
+                      Text('点击变量复制，再粘贴到文件路径输入框。')
                         .fontSize(Theme.FS_FOOT).fontColor(Theme.TEXT_TERTIARY).lineHeight(17)
                       Flex({ wrap: FlexWrap.Wrap }) {
                         ForEach(this.variables, (v: string) => {
@@ -651,7 +722,7 @@ struct CaptureSettings {
                         .backgroundColor(Theme.CHIP)
                         .borderRadius(Theme.R_CONTROL)
                         .onClick(() => { this.reset(); })
-                      Button('保存规则')
+                      Button('保存剪藏规则')
                         .layoutWeight(1).height(44).fontSize(14)
                         .enabled(this.vip)
                         .fontColor(Theme.TEXT_PRIMARY)

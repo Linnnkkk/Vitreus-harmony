@@ -124,7 +124,7 @@ export class RemoteCredentialStore {
   }
 
   // 冷启动读取：先查内存，再查系统保险箱
-  static async load(server: string): Promise<RemoteCredential | undefined> {
+  static async load(server: string, reportFailure: boolean = false): Promise<RemoteCredential | undefined> {
     server = RemoteCredentialStore.normalizeServer(server);
     if (RemoteCredentialStore.blocked.has(server)) { return undefined; }
     const epoch = RemoteCredentialStore.epochs.get(server) ?? 0;
@@ -144,11 +144,13 @@ export class RemoteCredentialStore {
       }
       const secret = rows[0].get(asset.Tag.SECRET) as Uint8Array | undefined;
       if (secret === undefined) {
+        if (reportFailure) { throw new Error('Invalid stored credential'); }
         return undefined;
       }
       const text = new util.TextDecoder().decodeToString(secret);
       const split = text.indexOf('\u0000');
       if (split < 0) {
+        if (reportFailure) { throw new Error('Invalid stored credential'); }
         return undefined;
       }
       const item: RemoteCredential = {
@@ -159,6 +161,9 @@ export class RemoteCredentialStore {
       RemoteCredentialStore.cache.set(server, item);
       return item;
     } catch (e) {
+      if (reportFailure && (e as BusinessError).code !== 24000002) {
+        throw new Error('Could not read stored credential');
+      }
       return undefined;
     }
   }

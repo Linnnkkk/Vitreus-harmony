@@ -58,6 +58,14 @@ export class StartupPreferences {
     return config;
   }
 
+  // 卡片要求进入笔记库。首页和「记住上次位置」只控制普通启动。
+  static cardOpenMode(context: common.UIAbilityContext, kind: string, hasServer: boolean): string {
+    if (hasServer && (kind === 'server' || (kind === 'current' && StartupPreferences.load(context).lastMode === 'remote'))) {
+      return 'remote';
+    }
+    return 'local';
+  }
+
   static enterMode(context: common.UIAbilityContext, mode: string): boolean {
     if (!StartupPreferences.validMode(mode)) { return false; }
     const config = StartupPreferences.load(context);

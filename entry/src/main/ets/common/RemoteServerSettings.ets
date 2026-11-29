@@ -2,6 +2,7 @@ import common from '@ohos.app.ability.common';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { RemoteCredentialStore } from './RemoteCredentialStore';
+import url from '@ohos.url';
 
 const DOMAIN = 0x0000;
 const TAG = 'RemoteServerSettings';
@@ -19,6 +20,22 @@ export class RemoteServerSettings {
     return context.filesDir + '/remote-server.json';
   }
 
+  static normalizeAddress(input: string): string {
+    const server = input.trim().replace(/\/+$/, '');
+    if (/[\s\\?#]/.test(server)) { return ''; }
+    const authority = /^https?:\/\/(\[[0-9a-f:.]+\]|[^\[\]/:@]+)(?::(\d{1,5}))?(?:\/.*)?$/i.exec(server);
+    if (authority === null) { return ''; }
+    const port = authority[2];
+    if (port !== undefined && (Number(port) < 1 || Number(port) > 65535)) { return ''; }
+    try {
+      const parsed = new url.URL(server);
+      if (parsed.hostname !== '' && parsed.username === '' && parsed.password === '') { return server; }
+    } catch (e) {
+      // Invalid hosts and ports must not be saved as the configured server.
+    }
+    return '';
+  }
+
   static load(context: common.UIAbilityContext): RemoteServerConfig | undefined {
     try {
       const path = RemoteServerSettings.filePath(context);
@@ -27,8 +44,8 @@ export class RemoteServerSettings {
       }
       const rec = JSON.parse(fs.readTextSync(path)) as Record<string, Object>;
       if (rec['cleared'] === true) { return { server: '' }; }
-      const server = typeof rec['server'] === 'string' ? (rec['server'] as string).trim() : '';
-      if (server === '' || !/^https?:\/\/[^/?#@\s]+/i.test(server)) {
+      const server = typeof rec['server'] === 'string' ? RemoteServerSettings.normalizeAddress(rec['server'] as string) : '';
+      if (server === '') {
         return undefined;
       }
       return { server: server };
@@ -39,8 +56,8 @@ export class RemoteServerSettings {
   }
 
   static save(context: common.UIAbilityContext, server: string): boolean {
-    const normalized = server.trim().replace(/\/+$/, '');
-    if (normalized === '' || !/^https?:\/\/[^/?#@\s]+/i.test(normalized)) {
+    const normalized = RemoteServerSettings.normalizeAddress(server);
+    if (normalized === '') {
       return false;
     }
     const body = '{"server":' + JSON.stringify(normalized) + '}';

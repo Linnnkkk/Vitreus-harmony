@@ -10,15 +10,15 @@
     },
     {
       "name": "card_bg_a",
-      "value": "#171A3D"
+      "value": "#343B4D"
     },
     {
       "name": "card_bg_b",
-      "value": "#252A65"
+      "value": "#2B3142"
     },
     {
       "name": "card_bg_c",
-      "value": "#1B1F49"
+      "value": "#232837"
     },
     {
       "name": "card_text",
@@ -31,6 +31,10 @@
     {
       "name": "card_plus_fg",
       "value": "#E8EAF8"
+    },
+    {
+      "name": "card_link",
+      "value": "#A99CFF"
     }
   ]
 }

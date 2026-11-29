@@ -44,7 +44,7 @@ struct Splash {
     PersistentStorage.persistProp('lanSharePort', 0);
     PersistentStorage.persistProp('lanShareTls', false);
     PersistentStorage.persistProp('aiModeEnabled', false);
-    PersistentStorage.persistProp('srvModeEnabled', false); // 伺服器持久开关（冷启动恢复优先级判断）
+    PersistentStorage.persistProp('srvModeEnabled', false); // 服务器持久开关（冷启动恢复优先级判断）
     PersistentStorage.persistProp('disclaimerAccepted', false);
     // 隐私政策同意记录：独立于免责声明，老用户（只同意过免责声明）升级后也要再确认一次
     PersistentStorage.persistProp('privacyAccepted', false);
@@ -79,7 +79,9 @@ struct Splash {
       // 「用 Vitreus 打开」：直接进目标库，不经模式选择，也不看「记住上次模式」。
       const open = OpenMarkdown.parseRequest(AppStorage.get<string>('openRequest'));
       if (open !== undefined) {
-        if (open.kind !== 'server') {
+        const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+        const mode = StartupPreferences.cardOpenMode(context, open.kind, url !== '');
+        if (mode === 'local' && open.kind !== 'server') {
           AppStorage.setOrCreate('bootMode', 'local');
           router.replaceUrl({ url: 'pages/NodeTest' });
           return;

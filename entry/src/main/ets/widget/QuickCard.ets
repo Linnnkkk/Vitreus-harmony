@@ -5,31 +5,40 @@ let storage = new LocalStorage();
 @Entry(storage)
 @Component
 struct QuickCard {
+  @LocalStorageProp('formId') formId: string = '';
+  @LocalStorageProp('quickLabel') quickLabel: string = '';
+  @LocalStorageProp('quickTarget') quickTarget: string = 'Inbox.md';
+
   build() {
     Stack() {
-      Row({ space: 10 }) {
-        Image($r('app.media.foreground'))
-          .width(26)
-          .height(26)
-          .borderRadius(8)
-          .opacity(0.88)
-          .objectFit(ImageFit.Contain)
-          .flexShrink(0)
-
-        Text('速记')
-          .fontSize('18vp')  // vp：不随系统大字体放大，避免 1x2 卡片里被挤成竖排
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .fontWeight(FontWeight.Medium)
-          .fontColor($r('app.color.card_text'))
-          .layoutWeight(1)
+      Row({ space: 6 }) {
+        Column({ space: 2 }) {
+          Text(this.quickLabel || '速记')
+            .fontSize('16vp')
+            .lineHeight('20vp')
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.card_text'))
+            .width('100%')
+          Text(this.quickTarget)
+            .fontSize('11vp')
+            .lineHeight('15vp')
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .fontColor($r('app.color.card_text'))
+            .opacity(0.85)
+            .width('100%')
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
 
         Text('＋')
           .fontSize('20vp')
           .fontWeight(FontWeight.Lighter)
           .fontColor($r('app.color.card_plus_fg'))
-          .width(34)
-          .height(34)
+          .width(26)
+          .height(26)
           .textAlign(TextAlign.Center)
           .backgroundColor($r('app.color.card_plus_bg'))
           .borderRadius(17)
@@ -51,7 +60,7 @@ struct QuickCard {
         'action': 'router',
         'abilityName': 'ShareAbility',
         'params': {
-          'mode': 'quicknote'
+          'mode': 'quicknote', 'widgetForm': this.formId
         }
       });
     })

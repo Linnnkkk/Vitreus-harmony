@@ -1,4 +1,4 @@
-// 伺服器凭证保存前的网络安全提示弹窗（样式同 Splash 免责声明：遮罩+玻璃卡+主按钮）
+// 服务器凭证保存前的网络安全提示弹窗（样式同 Splash 免责声明：遮罩+玻璃卡+主按钮）
 // 触发点：LanServerPage.saveCredAndEnable + LocalWeb 面板两处凭证保存（srv-cred-form / srv-cred）
 // 每次保存都提示（不设"不再提醒"——涉及用户数据安全预期）
 @Component
@@ -17,7 +17,7 @@ export struct SrvSafetyDialog {
             .margin({ top: 4 })
 
           Column({ space: 10 }) {
-            Text('1. 伺服器通过局域网传输你的笔记，默认这一通道没有加密（可在页面里开启“加密连接”）。')
+            Text('1. 服务器通过局域网传输你的笔记，默认这一通道没有加密（可在页面里开启“内网加密”）。')
               .fontSize(13)
               .fontColor('#C8CEE8')
               .textAlign(TextAlign.Start)
@@ -25,7 +25,7 @@ export struct SrvSafetyDialog {
               .fontSize(13)
               .fontColor('#C8CEE8')
               .textAlign(TextAlign.Start)
-            Text('3. 如果确需在外使用，请开启“加密连接”，并优先使用手机个人热点、只让信任的设备连接——这是最稳妥的方式。')
+            Text('3. 如果需要在公共网络下使用，请开启“内网加密”，并优先使用手机个人热点、只让信任的设备连接——这是最稳妥的方式。')
               .fontSize(13)
               .fontColor('#C8CEE8')
               .textAlign(TextAlign.Start)

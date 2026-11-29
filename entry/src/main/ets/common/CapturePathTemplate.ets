@@ -6,6 +6,8 @@ export interface CapturePathTemplates {
   quickNotePath: string;
   quickNoteHeading: string;
   clipPath: string;
+  clipRecordPath?: string;
+  clipRecordHeading?: string;
 }
 
 export interface CaptureHeadingInfo {
@@ -62,7 +64,9 @@ export class CapturePathTemplate {
       version: 1,
       quickNotePath: '',
       quickNoteHeading: '',
-      clipPath: ''
+      clipPath: '',
+      clipRecordPath: '',
+      clipRecordHeading: ''
     };
   }
 

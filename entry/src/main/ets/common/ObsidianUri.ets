@@ -11,14 +11,21 @@ export function isObsidianUri(url: string): boolean {
 export function obsidianUriScript(url: string): string {
   const arg: string = JSON.stringify(url);
   return "(function(u){try{" +
-    "var e=u.substr(11),o;" +
-    "if(e.indexOf('vault/')===0){var t=e.substr(6).split('/').map(function(x){return decodeURIComponent(x);});o={action:'open',vault:t[0],file:t.slice(1).join('/')};}" +
-    "else{var q={},n=e.indexOf('?'),i=e.indexOf('#',Math.max(0,n));" +
-    "if(i>=0){q.hash=e.substr(i+1);e=e.substr(0,i);}" +
-    "var s='';if(n>=0){s=e.substr(n+1);e=e.substr(0,n);}" +
-    "s.split('&').forEach(function(p){if(!p)return;var k=p.indexOf('='),a=k<0?p:p.substr(0,k),v=k<0?null:p.substr(k+1);q[decodeURIComponent(a)]=v!==null?decodeURIComponent(v):'true';});" +
-    "while(e.length>0&&e.charAt(e.length-1)==='/'){e=e.substr(0,e.length-1);}" +
-    "q.action=e;o=q;}" +
-    "if(typeof window.OBS_ACT==='function'){window.OBS_ACT(o);}else{console.log('[vt] OBS_ACT missing');}" +
+    "var action=u.slice(11),params={};" +
+    "if(action.indexOf('vault/')===0){" +
+    "var path=action.slice(6).split('/').map(function(segment){return decodeURIComponent(segment);});" +
+    "params={action:'open',vault:path[0],file:path.slice(1).join('/')};" +
+    "}else{" +
+    "var hashAt=action.indexOf('#'),hash=hashAt>=0?action.slice(hashAt+1):null;" +
+    "if(hashAt>=0){action=action.slice(0,hashAt);}" +
+    "var queryAt=action.indexOf('?'),query=queryAt>=0?action.slice(queryAt+1):'';" +
+    "if(queryAt>=0){action=action.slice(0,queryAt);}" +
+    "query.split('&').forEach(function(part){" +
+    "if(!part)return;var equals=part.indexOf('='),key=equals<0?part:part.slice(0,equals);" +
+    "var decodedKey=decodeURIComponent(key);" +
+    "if(decodedKey!=='__proto__'){params[decodedKey]=equals<0?'true':decodeURIComponent(part.slice(equals+1));}});" +
+    "if(hash!==null){params.hash=hash;}" +
+    "params.action=action.replace(/\\/+$/,'');}" +
+    "if(typeof window.OBS_ACT==='function'){window.OBS_ACT(params);}else{console.log('[vt] OBS_ACT missing');}" +
     "}catch(err){console.log('[vt] obsidian-uri fail '+err);}})(" + arg + ");";
 }

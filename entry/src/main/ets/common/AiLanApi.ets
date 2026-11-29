@@ -98,11 +98,11 @@ export class AiLanApi {
     return true;
   }
 
-  static pairingInfo(status: AiLanStatus): string {
+  static pairingInfo(status: AiLanStatus, address: string = LanShareApi.getLanIp()): string {
     const info: AiLanPairingInfo = {
       version: 1,
       deviceId: status.deviceId,
-      address: LanShareApi.getLanIp(),
+      address: address,
       port: status.port,
       fingerprint: status.fingerprint,
       pairingCode: status.pairingCode ?? ''

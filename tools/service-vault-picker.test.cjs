@@ -39,6 +39,28 @@ test('floating selector follows active vault and preserves encoded WebDAV IDs',(
 });
 test('floating panel has independent shared default selectors and native active-vault reporting',()=>{const source=fs.readFileSync(path.join(root,'pages/LocalWeb.ets'),'utf8');assert.match(source,/vaultPicker\('srv'\)/);assert.match(source,/vaultPicker\('ai'\)/);assert.match(source,/ServiceVaultApi.set\(kind, vault\)/);assert.match(source,/action: 'active', vault: vault/);assert.match(source,/__vaultConfig&&window.__vaultConfig.id/);});
 
+test('native WebDAV changes invoke the live Ignis vault reconciliation only on the local page', () => {
+  const source = fs.readFileSync(path.join(root, 'pages/LocalWeb.ets'), 'utf8');
+  const method = source.match(/^  private onWebDavVaultListChanged\(\): void \{[\s\S]*?^  \}/m)[0];
+  let calls = 0;
+  const context = vm.createContext({ window: { __vtRefreshVaultList: async () => { calls++; } },
+    location: { origin: 'http://127.0.0.1:6791' } });
+  const page = vm.runInContext(stripTypeScriptTypes(`(new (class { ${method} })())`), context);
+  Object.assign(page, { localVisible: true, openDocumentReady: true, webDavVaultListRevision: 1,
+    safeRun: script => { vm.runInContext(script, context); } });
+  page.onWebDavVaultListChanged();
+  assert.equal(calls, 1);
+  page.localVisible = false;
+  page.onWebDavVaultListChanged();
+  page.localVisible = true;
+  page.openDocumentReady = false;
+  page.onWebDavVaultListChanged();
+  page.openDocumentReady = true;
+  context.location.origin = 'https://external.test';
+  page.onWebDavVaultListChanged();
+  assert.equal(calls, 1);
+});
+
 function deferred(){let resolve,reject;const promise=new Promise((r,j)=>{resolve=r;reject=j;});return{promise,resolve,reject};}
 async function waitForPosts(f,count=1){for(let i=0;i<20&&f.posts().length<count;i++)await Promise.resolve();assert.equal(f.posts().length,count);}
 function nativeFixture(options={}){
@@ -46,7 +68,7 @@ function nativeFixture(options={}){
  const methods=source.slice(source.indexOf('  private vaultPanelBusy:'),source.indexOf('  private lastSrvAddr:'));
  const snapshots={window:{__vaultConfig:{id:'远程 & notes'},__currentVaultId:'远程 & notes'},location:{origin:'http://127.0.0.1:6791'},document:{hidden:false}};
  const calls=[],timers=new Map();let serial=0;
- const context={WebDavSettings:{consumeAutoOpen(){}},ServiceVaultApi:{status:async()=>{calls.push('status');return options.status?options.status():{activeVault:snapshots.window.__currentVaultId};},set:async()=>options.save?options.save():{}},AiLanApi:{status:async()=>options.aiStatus?options.aiStatus():({access:{vaultIds:[]}})},
+ const context={AppStorage:{setOrCreate(){}},WebDavSettings:{consumeAutoOpen(){}},ServiceVaultApi:{status:async()=>{calls.push('status');return options.status?options.status():{activeVault:snapshots.window.__currentVaultId};},set:async()=>options.save?options.save():{}},AiLanApi:{status:async()=>options.aiStatus?options.aiStatus():({access:{vaultIds:[]}})},
   http:{RequestMethod:{POST:'POST'},HttpDataType:{STRING:'STRING'},createHttp:()=>({request:async(url,request)=>{calls.push(JSON.parse(request.extraData));return options.response?options.response():{responseCode:200,result:JSON.stringify({activeVault:snapshots.window.__currentVaultId})};},destroy:()=>calls.push('destroy')})},
   setInterval:(fn,ms)=>{assert.equal(ms,1700);timers.set(++serial,fn);return serial;},clearInterval:id=>timers.delete(id)};
  vm.createContext(context);vm.createContext(snapshots);
@@ -116,6 +138,14 @@ test('late panel refresh cannot overwrite a newly saved default',async()=>{
 });
 test('main document hooks reset native epoch and legacy active iframe reporting is absent',()=>{
  const source=fs.readFileSync(path.join(root,'pages/LocalWeb.ets'),'utf8');
- assert.doesNotMatch(source,/trackActive|vault-active/);assert.match(source,/onPageBegin\(\(\) => \{\s*this.pdfExport.cancel\('PDF document navigated'\);\s*this.stopActiveVaultPoll\(\);/);assert.match(source,/onPageEnd\(\(event\) => \{\s*this.startActiveVaultPoll\(\);/);
- for(const hook of ['onPageHide','aboutToDisappear'])assert.match(source,new RegExp(hook+'\\(\\) \\{\\s*this.pdfExport.cancel\\([^;]+;\\s*this.stopActiveVaultPoll\\(\\);'));
+ assert.doesNotMatch(source,/trackActive|vault-active/);
+ const begin=source.match(/\.onPageBegin\(\(\) => \{([\s\S]*?)^\s*\}\)/m);
+ assert.ok(begin);
+ assert.match(begin[1],/this\.pdfExport\.cancel\('PDF document navigated'\);\s*this\.stopActiveVaultPoll\(\);/);
+ assert.match(source,/onPageEnd\(\(event\) => \{\s*this\.startActiveVaultPoll\(\);/);
+ for(const hook of ['onPageHide','aboutToDisappear']){
+  const body=source.match(new RegExp('^  '+hook+'\\(\\) \\{([\\s\\S]*?)^  \\}','m'));
+  assert.ok(body,hook);
+  assert.match(body[1],/this\.pdfExport\.cancel\([^;]+;\s*this\.stopActiveVaultPoll\(\);/);
+ }
 });

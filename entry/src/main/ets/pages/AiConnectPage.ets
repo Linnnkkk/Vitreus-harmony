@@ -31,6 +31,7 @@ struct AiConnectPage {
   private pageAlive: boolean = false;
   private epoch: number = 0;
   private statusRevision: number = 0;
+  private refreshSequence: number = 0;
   // Enable only after this exact connector version is publicly downloadable and verified.
   private readonly connectorPublished: boolean = true;
   private readonly installCommand: string = 'npm install --global @liiink/vitreus-ai-connector@1.3.9-beta.1';
@@ -219,7 +220,7 @@ struct AiConnectPage {
     // Explicit whitelist only. Never serialize status, pairing material, vault names or errors.
     const text = 'Vitreus 1.4.0 · 局域网连接诊断\n' + AiLanApi.diagnosticSummary() +
       '\nAI服务：' + (status === null ? '未知' : (status.running ? '运行' : '停止')) +
-      '\n伺服器：' + (AppStorage.get<boolean>('srvRunning') === true ? '运行' : '停止') +
+      '\n服务器：' + (AppStorage.get<boolean>('srvRunning') === true ? '运行' : '停止') +
       '\n局域网地址：' + (LanShareApi.getLanIp() === '' ? '未检测到' : '已检测到（已隐藏）') +
       '\n设备发现：' + (status === null ? '未知' : (status.discoveryAvailable ? '可用' : '不可用')) +
       '\n授权策略：' + (this.accessReady() ? '已确认' : '未知') +
@@ -234,17 +235,20 @@ struct AiConnectPage {
     }
     const requestEpoch = this.epoch;
     const requestRevision = this.statusRevision;
+    const sequence = ++this.refreshSequence;
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
-    let result = await AiLanApi.status();
+    const result = await AiLanApi.status();
     let leaseOk: boolean = true;
-    if (!this.pageAlive || !this.pageVisible || requestEpoch !== this.epoch || requestRevision !== this.statusRevision) {
+    if (!this.pageAlive || !this.pageVisible || requestEpoch !== this.epoch ||
+      requestRevision !== this.statusRevision || sequence !== this.refreshSequence) {
       return;
     }
     if (result !== null) {
       AppStorage.setOrCreate('aiRunning', result.running);
       leaseOk = await this.reconcileLease(context);
     }
-    if (this.pageAlive && this.pageVisible && requestEpoch === this.epoch && requestRevision === this.statusRevision) {
+    if (this.pageAlive && this.pageVisible && requestEpoch === this.epoch &&
+      requestRevision === this.statusRevision && sequence === this.refreshSequence) {
       this.status = result;
       this.message = result === null ? '无法连接本机 AI 服务，请先启动 Node 服务。' :
         (result.running && !leaseOk ? 'AI 服务正在运行，但系统未授权后台运行；切到后台后服务可能暂停。' : '');
@@ -379,6 +383,10 @@ struct AiConnectPage {
     if (this.busy || this.confirmWrite || !this.accessReady() || this.status === null || !this.status.running) {
       return;
     }
+    if (!VipService.isVip()) {
+      this.message = 'AI 连接是会员功能，请先开通会员。';
+      return;
+    }
     this.busy = true;
     try {
       this.statusRevision++;
@@ -400,8 +408,21 @@ struct AiConnectPage {
             this.message = '配对码未返回，请重试。';
           }
         } else if (this.pageAlive && this.pageVisible && requestEpoch === this.epoch) {
+          if (!VipService.isVip() || !result.running) {
+            this.message = '会员权益或 AI 连接状态已变更，未复制配对信息。';
+            return;
+          }
+          const address = LanShareApi.getLanIp();
+          if (address === '') {
+            this.message = '局域网连接已断开，请重新连接 Wi-Fi 后再配对。';
+            return;
+          }
+          if (result.pairingExpiresAt !== undefined && result.pairingExpiresAt <= Date.now()) {
+            this.message = '配对码已过期，请重新生成。';
+            return;
+          }
           try {
-            const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, AiLanApi.pairingInfo(result));
+            const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, AiLanApi.pairingInfo(result, address));
             await pasteboard.getSystemPasteboard().setData(data);
             if (this.pageAlive && requestEpoch === this.epoch) {
               this.message = '配对信息已复制；仅可使用一次，2 分钟后过期，请勿公开分享。';
