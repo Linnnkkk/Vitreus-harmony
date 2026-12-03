@@ -4,7 +4,7 @@ import { common, Want } from '@kit.AbilityKit';
 // 更新说明弹窗：主界面(ModeSelect)与 ArkWeb 页(LocalWeb)共用同一份内容与同一个已读 id。
 // 两处各写一份、id 不一致时会互相覆盖 notice-state.json 里唯一的 lastSeenNoticeId，
 // 造成「每进一个页面都弹」。改 id/内容只在这里改一处。
-export const UPDATE_NOTICE_ID: string = 'vitreus-1.5.2';
+export const UPDATE_NOTICE_ID: string = 'vitreus-1.5.3';
 
 @Component
 export struct UpdateNoticeDialog {
@@ -31,7 +31,7 @@ export struct UpdateNoticeDialog {
   build() {
           Column() {
             Column({ space: 14 }) {
-              Text('Vitreus 1.5.2 更新')
+              Text('Vitreus 1.5.3 更新')
                 .fontSize(22)
                 .fontWeight(FontWeight.Bold)
                 .fontColor('#F2F3FF')
@@ -39,13 +39,25 @@ export struct UpdateNoticeDialog {
                 .textAlign(TextAlign.Start)
               Scroll() {
                 Column({ space: 8 }) {
-                  Text('新增公网访问（服务器模式）')
+                  Text('新增')
                     .fontSize(14)
                     .fontWeight(FontWeight.Bold)
                     .fontColor('#E4E8FF')
                     .width('100%')
                     .textAlign(TextAlign.Start)
-                  Text('开启后生成一个自带 HTTPS 加密的外网地址，不在同一个 Wi-Fi 也能用浏览器打开笔记，登录用同一套账号密码，无需额外配置。悬浮按钮的功能面板里也能一键开关。')
+                  Text('· 删除的笔记会移到「Vitreus 回收站」文件夹，和笔记库放在一起，在文件管理里就能找到；保留 30 天，误删可以找回')
+                    .fontSize(13)
+                    .fontColor('#C4C9E8')
+                    .lineHeight(21)
+                    .width('100%')
+                    .textAlign(TextAlign.Start)
+                  Text('· 支持 vitreus:// 和 obsidian:// 链接，在其他 App 里点链接可以直接打开指定笔记')
+                    .fontSize(13)
+                    .fontColor('#C4C9E8')
+                    .lineHeight(21)
+                    .width('100%')
+                    .textAlign(TextAlign.Start)
+                  Text('· 鸿蒙 PC 和平板自由窗口会记住窗口大小和位置，每个笔记库各记各的')
                     .fontSize(13)
                     .fontColor('#C4C9E8')
                     .lineHeight(21)
@@ -58,25 +70,19 @@ export struct UpdateNoticeDialog {
                     .width('100%')
                     .textAlign(TextAlign.Start)
                     .margin({ top: 6 })
-                  Text('· 完善本地笔记副窗口功能')
+                  Text('· 公网访问更快、更稳定，修复公网访问时偶发闪退')
                     .fontSize(13)
                     .fontColor('#C4C9E8')
                     .lineHeight(21)
                     .width('100%')
                     .textAlign(TextAlign.Start)
-                  Text('· 还没有笔记库时，可以先登录 Obsidian')
+                  Text('· 从文件管理等 App 拖进来的图片保留原文件名')
                     .fontSize(13)
                     .fontColor('#C4C9E8')
                     .lineHeight(21)
                     .width('100%')
                     .textAlign(TextAlign.Start)
-                  Text('· 鸿蒙 PC 沉浸式窗口支持从顶部拖动')
-                    .fontSize(13)
-                    .fontColor('#C4C9E8')
-                    .lineHeight(21)
-                    .width('100%')
-                    .textAlign(TextAlign.Start)
-                  Text('· 悬浮按钮优化')
+                  Text('· 修复文件拖到笔记区域以外时，整个页面被替换的问题')
                     .fontSize(13)
                     .fontColor('#C4C9E8')
                     .lineHeight(21)

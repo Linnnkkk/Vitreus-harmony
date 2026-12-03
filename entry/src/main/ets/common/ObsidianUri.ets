@@ -29,3 +29,29 @@ export function obsidianUriScript(url: string): string {
     "if(typeof window.OBS_ACT==='function'){window.OBS_ACT(params);}else{console.log('[vt] OBS_ACT missing');}" +
     "}catch(err){console.log('[vt] obsidian-uri fail '+err);}})(" + arg + ");";
 }
+
+// 外部深链投递：App 可能刚冷启动，等 Obsidian 布局就绪再执行；超时放弃。
+export function obsidianUriWhenReadyScript(url: string): string {
+  return "(function(){var n=0;(function go(){n++;" +
+    "if(typeof window.OBS_ACT==='function'&&window.app&&window.app.workspace&&window.app.workspace.layoutReady){" +
+    "console.log('[vt] deep link '+" + JSON.stringify(url) + ");" + obsidianUriScript(url) + "return;}" +
+    "if(n<200){setTimeout(go,300);}else{console.log('[vt] deep link timeout');}})();})();";
+}
+
+// 取走待投递的外部深链（EntryAbility 存入）；超过 2 分钟的作废，免得很久以后突然执行。
+export function takePendingObsidianUri(now: number = Date.now()): string {
+  const raw = AppStorage.get<string>('obsidianUriPending') ?? '';
+  if (raw === '') { return ''; }
+  AppStorage.setOrCreate('obsidianUriPending', '');
+  try {
+    const data = JSON.parse(raw) as Record<string, Object>;
+    const at = data['at'];
+    const uri = data['uri'];
+    if (typeof at !== 'number' || typeof uri !== 'string' || Math.abs(now - at) > 2 * 60 * 1000 || !isObsidianUri(uri)) {
+      return '';
+    }
+    return uri;
+  } catch (e) {
+    return '';
+  }
+}

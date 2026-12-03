@@ -12,6 +12,8 @@ const TAG = 'QuickCapture';
 
 // 默认库名（用户拍板 2026-09-17）：自动建的库叫 vault（ignis 的 "My Vault" 约定不再沿用）
 const DEFAULT_VAULT_NAME = 'vault';
+// 删除的笔记由 Ignis 挪到库根目录下的这个文件夹（与 ignis config.js 的 TRASH_BIN_NAME 一致），它不是库
+const TRASH_BIN_NAME = 'Vitreus 回收站';
 
 export interface QuickCaptureFormattingOptions {
   isTask: boolean;
@@ -207,7 +209,7 @@ export class QuickCapture {
       const withMeta: string[] = [];
       const others: string[] = [];
       for (const n of names) {
-        if (n.startsWith('.')) {
+        if (n.startsWith('.') || n === TRASH_BIN_NAME) {
           continue;
         }
         const p = root + '/' + n;

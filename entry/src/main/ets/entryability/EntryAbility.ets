@@ -13,9 +13,12 @@ import { AiLanApi } from '../common/AiLanApi';
 import { BackgroundLease } from '../common/BackgroundLease';
 import { StartupPreferences } from '../common/StartupPreferences';
 import { OpenMarkdown, OpenRequest } from '../common/OpenMarkdown';
+import { DeepLink, parseDeepLink } from '../common/DeepLink';
+import { WindowFrames } from '../common/WindowFrames';
 import { WidgetStore, WidgetConfig } from '../common/WidgetStore';
 import { WebDavSettings } from '../common/WebDavSettings';
 import { WebDavRuntime } from '../common/WebDavRuntime';
+import BuildProfile from 'BuildProfile';
 
 const DOMAIN = 0x0000;
 // A PC system instance has its own AppStorage and Node runtime, but shares the app files.
@@ -26,6 +29,7 @@ export default class EntryAbility extends UIAbility {
   private vipCheckQueue: Promise<void> = Promise.resolve();
   private windowStage: window.WindowStage | null = null;
   private desktopCompanion: boolean = false;
+  private stopFrameTracking: (() => void) | undefined = undefined;
 
   private desktopWindowLease: fileIo.File | undefined;
 
@@ -81,6 +85,10 @@ export default class EntryAbility extends UIAbility {
     // 否则进本地/远程网页页时要现场拉起渲染进程，白屏时间平白多出一截
     try {
       webview.WebviewController.initializeWebEngine();
+      // 仅调试包开网页调试（真机排查手写笔等只能在页面里看的问题）；发布包 DEBUG=false
+      if (BuildProfile.DEBUG) {
+        webview.WebviewController.setWebDebuggingAccess(true);
+      }
     } catch (e) {
       hilog.warn(DOMAIN, 'Vitreus', 'initializeWebEngine failed');
     }
@@ -139,13 +147,33 @@ export default class EntryAbility extends UIAbility {
       return undefined;
     }
     const raw = want.parameters?.[OpenMarkdown.PARAM];
+    const link = typeof raw !== 'string' && typeof want.uri === 'string' ? parseDeepLink(want.uri) : undefined;
+    if (link !== undefined && link.kind !== 'open') {
+      if (link.kind === 'deliver') {
+        AppStorage.setOrCreate('obsidianUriPending', JSON.stringify({ uri: link.uri, at: Date.now() }));
+        AppStorage.setOrCreate('obsidianUriTick', (AppStorage.get<number>('obsidianUriTick') ?? 0) + 1);
+      }
+      return undefined;
+    }
     // 文件打开的 Want 只承载打开笔记；卡片的执行动作由本机卡片配置生成。
     const incoming = OpenMarkdown.parseRequest(typeof raw === 'string' ? raw : undefined);
-    const request = typeof raw === 'string' ? (incoming?.act === 'open' ? incoming : undefined) : this.widgetRequest(want);
+    const request = link !== undefined ? this.deepLinkRequest(link) :
+      typeof raw === 'string' ? (incoming?.act === 'open' ? incoming : undefined) : this.widgetRequest(want);
     if (request === undefined || (request.kind === 'webdav' && !VipService.isVip())) { return undefined; }
     if (request.kind === 'webdav' && !WebDavSettings.matches(this.context.filesDir, request.vault,
       request.webDavFingerprint ?? '')) { return undefined; }
     AppStorage.setOrCreate('openRequest', OpenMarkdown.encodeRequest(request));
+    return request;
+  }
+
+  // 深链打开笔记：不写库 = 当前库；库名对上 WebDAV 库按 WebDAV（仍要会员），否则按本地库目录名。
+  private deepLinkRequest(link: DeepLink): OpenRequest {
+    const request: OpenRequest = { kind: 'current', vault: '', file: link.file, at: Date.now(), act: 'open' };
+    if (link.vault === '') { return request; }
+    const config = WebDavSettings.findFromDir(this.context.filesDir, link.vault);
+    request.vault = link.vault;
+    request.kind = config !== undefined ? 'webdav' : 'local';
+    if (config !== undefined) { request.webDavFingerprint = WebDavSettings.fingerprint(config); }
     return request;
   }
 
@@ -259,6 +287,12 @@ export default class EntryAbility extends UIAbility {
       hilog.error(DOMAIN, 'testTag', 'Failed to set immersive status bar. Cause: %{public}s', JSON.stringify(err));
     }
 
+    // 主窗口的位置/大小记忆；PC 上额外的笔记窗口（desktopCompanion）按库在 VaultWindowPage 里记
+    if (!this.desktopCompanion) {
+      WindowFrames.restoreMain(this.context.filesDir, windowStage, mainWindow);
+      this.stopFrameTracking = WindowFrames.track(this.context.filesDir, mainWindow, () => 'main');
+    }
+
     windowStage.loadContent(this.desktopCompanion ? 'pages/VaultWindowPage' : 'pages/Splash', (err) => {
       if (err.code) {
         hilog.error(DOMAIN, 'testTag', 'Failed to load the content. Cause: %{public}s', JSON.stringify(err));
@@ -282,6 +316,8 @@ export default class EntryAbility extends UIAbility {
   onWindowStageDestroy(): void {
     // Main window is destroyed, release UI related resources
     hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onWindowStageDestroy');
+    this.stopFrameTracking?.();
+    this.stopFrameTracking = undefined;
     if (this.desktopWindowLease !== undefined) {
       fileIo.closeSync(this.desktopWindowLease);
       this.desktopWindowLease = undefined;

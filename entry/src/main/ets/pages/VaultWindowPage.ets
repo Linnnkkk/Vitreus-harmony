@@ -17,6 +17,7 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { themeFolderScript } from '../common/ObsidianThemeFolder';
 import { isObsidianUri, obsidianUriScript } from '../common/ObsidianUri';
 import { isVaultWindowUrl, startVaultWindow, VAULT_WINDOW_ORIGIN, vaultWindowLabel, vaultWindowUrl } from '../common/VaultWindow';
+import { WindowFrames } from '../common/WindowFrames';
 
 @Entry
 @Component
@@ -35,6 +36,9 @@ struct VaultWindowPage {
   @State private webEdge: number = 0;
   private desktopWindowReserve: number = 0;
   private pageAlive: boolean = true;
+  // 窗口位置/大小按库记忆：选库后才有库名，回到选库界面时暂停记录
+  private frameVault: string = '';
+  private stopFrameTracking: (() => void) | undefined = undefined;
   private readonly backProbe: WebBackProbe = new WebBackProbe();
   @State private popupShow: boolean = false;
   @State private popupEpoch: number = 0;
@@ -70,6 +74,8 @@ struct VaultWindowPage {
 
   aboutToDisappear(): void {
     this.pageAlive = false;
+    this.stopFrameTracking?.();
+    this.stopFrameTracking = undefined;
     this.backProbe.cancel();
     this.popupShow = false;
     this.clipBridge.documentChanged();
@@ -102,6 +108,23 @@ struct VaultWindowPage {
     return true;
   }
 
+  private rememberFrame(vault: string): void {
+    try {
+      const ctx = this.hostContext();
+      const win = ctx.windowStage.getMainWindowSync();
+      this.frameVault = '';
+      WindowFrames.restore(ctx.filesDir, win, 'vault:' + vault).finally(() => {
+        if (this.pageAlive && !this.pickerOpen) { this.frameVault = vault; }
+      });
+      if (this.stopFrameTracking === undefined) {
+        this.stopFrameTracking = WindowFrames.track(ctx.filesDir, win,
+          () => this.frameVault === '' ? '' : 'vault:' + this.frameVault);
+      }
+    } catch (_) {
+      // 拿不到窗口就不记，不影响打开笔记库
+    }
+  }
+
   private hostContext(): common.UIAbilityContext {
     return this.getUIContext().getHostContext() as common.UIAbilityContext;
   }
@@ -114,6 +137,7 @@ struct VaultWindowPage {
 
   private showPicker(): void {
     this.pickerOpen = true;
+    this.frameVault = '';
     this.backProbe.cancel();
     this.popupShow = false;
     this.clipBridge.documentChanged();
@@ -173,6 +197,7 @@ struct VaultWindowPage {
         this.controller.loadUrl(target);
       }
       this.pickerOpen = false;
+      this.rememberFrame(vault.id);
     } catch (_) {
       this.onNavigationError();
     }

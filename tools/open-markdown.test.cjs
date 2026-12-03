@@ -227,7 +227,9 @@ test('remote upload fails loudly when the read-back differs, the server errors, 
 
 test('the system open-with entry, handoff and startup routing are wired',()=>{
   const manifest=read('../module.json5');
-  const viewBlock=manifest.slice(manifest.indexOf('ohos.want.action.viewData'),manifest.indexOf('ohos.want.action.viewData')+900);
+  // EntryAbility also declares viewData for vitreus:// deep links; the file-open entry is ShareAbility's.
+  const viewAt=manifest.indexOf('ohos.want.action.viewData',manifest.indexOf('"name": "ShareAbility"'));
+  const viewBlock=manifest.slice(viewAt,viewAt+900);
   // file-open entries use `type` (UTD/MIME) + linkFeature FileOpen; `utd` is the share-only field and is not matched by the file manager
   assert.match(viewBlock,/"type":\s*"general\.markdown"[\s\S]{0,120}"linkFeature":\s*"FileOpen"/);
   assert.match(viewBlock,/"type":\s*"text\/markdown"[\s\S]{0,120}"linkFeature":\s*"FileOpen"/);

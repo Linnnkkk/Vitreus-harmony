@@ -12,7 +12,7 @@ import { ensurePermissions, LOCATION_PERMISSIONS } from '../common/AppPermission
 import { getStatusbarHeightVp } from '../common/SafeArea';
 import { WebPopupSheet } from '../common/WebPopupSheet';
 import { WebBackProbe } from '../common/WebBackProbe';
-import { isObsidianUri, obsidianUriScript } from '../common/ObsidianUri';
+import { isObsidianUri, obsidianUriScript, obsidianUriWhenReadyScript, takePendingObsidianUri } from '../common/ObsidianUri';
 import { getObsidianInsetScript } from '../common/ObsidianInset';
 import { themeFolderScript } from '../common/ObsidianThemeFolder';
 import { DESKTOP_EDGE_PROXY, DesktopEdgeBridge, DesktopWindowBar, desktopWebChrome, isDesktopWindowDevice } from '../components/DesktopWindowBar';
@@ -284,6 +284,8 @@ struct WebShell {
   // ArkWeb 宿主必须接住（不接=渲染进程阻塞、点击无响应）。issue#3
   // 桌面卡片在 App 已打开时的请求：EntryAbility.onNewWant 递增，本页直接执行
   @StorageLink('openRequestTick') @Watch('onOpenRequestTick') private openRequestTick: number = 0;
+  // 外部深链（vitreus:// / obsidian://）里交给 Obsidian 自己处理的动作
+  @StorageLink('obsidianUriTick') @Watch('onObsidianUriTick') private obsidianUriTick: number = 0;
   @StorageProp('miniEntering') private miniEntering: boolean = false;
   @State private popupShow: boolean = false;
   @State private popupHost: string = '';
@@ -415,6 +417,17 @@ struct WebShell {
 
   onOpenRequestTick(propName: string): void {
     if (this.pageAlive) { this.deliverPendingOpen(); }
+  }
+
+  onObsidianUriTick(propName: string): void {
+    if (this.pageAlive) { this.deliverPendingObsidianUri(); }
+  }
+
+  private deliverPendingObsidianUri(): void {
+    if (this.remoteCompanion) { return; }
+    if (!this.openDocumentReady) { return; }
+    const uri = takePendingObsidianUri();
+    if (uri !== '') { this.webController.runJavaScript(obsidianUriWhenReadyScript(uri)); }
   }
 
   private async openRemoteWindow(): Promise<void> {
@@ -714,6 +727,7 @@ struct WebShell {
           this.openDocumentReady = true;
           if (this.desktopWindow) { this.safeRun(desktopWebChrome(this.desktopWindowReserve)); }
           this.deliverPendingOpen();
+          this.deliverPendingObsidianUri();
           // 一句可核实的诊断：客户端缓存层到底有没有装上、分区是否已定。
           // 没装上（scope 空）就等于没有加速，速度问题要按"未启用"排查。
           // 诊断必须可核实：取值走 runJavaScript 回调（console 与 hilog 都可能抓不到），

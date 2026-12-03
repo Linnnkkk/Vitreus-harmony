@@ -85,6 +85,12 @@
           {
             "entities": ["entity.system.home"],
             "actions": ["action.system.home"]
+          },
+          {
+            // 外部深链：只认 scheme 不限 host，裸 vitreus:// 也能拉起；目标由 DeepLink.ets 解析
+            "entities": ["entity.system.browsable"],
+            "actions": ["ohos.want.action.viewData"],
+            "uris": [{ "scheme": "vitreus" }, { "scheme": "obsidian" }]
           }
         ]
       },

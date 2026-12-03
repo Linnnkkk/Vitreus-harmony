@@ -12,11 +12,17 @@ import (
 	"sync"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/urfave/cli/v2"
 )
 
 // HarmonyOS rejects SO_BROADCAST, which Go sets on every UDP socket, so DNS
 // queries go over TCP to the nameservers from resolv.conf.
 func init() {
+	// cloudflared turns every failure (e.g. a 429 when requesting a quick tunnel)
+	// into os.Exit(1), which would take the whole app down. Let main() return
+	// instead; VitreusTunnelRunning then reports 0 and Ignis reports the failure.
+	cli.OsExiter = func(int) {}
+
 	dialer := &net.Dialer{}
 	net.DefaultResolver = &net.Resolver{
 		PreferGo: true,

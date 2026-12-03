@@ -21,7 +21,7 @@ import { PublicShareApi, PublicShareStatus } from '../common/PublicShareApi';
 import { VipService } from '../common/VipService';
 import { LocalNotePopup } from '../common/LocalNotePopup';
 import { NOTE_BACK_SCRIPT, WebBackProbe } from '../common/WebBackProbe';
-import { isObsidianUri, obsidianUriScript } from '../common/ObsidianUri';
+import { isObsidianUri, obsidianUriScript, obsidianUriWhenReadyScript, takePendingObsidianUri } from '../common/ObsidianUri';
 import { OpenMarkdown } from '../common/OpenMarkdown';
 import { SrvSafetyDialog } from '../common/SrvSafetyDialog';
 import { UpdateNoticeDialog, UPDATE_NOTICE_ID } from '../components/UpdateNotice';
@@ -70,6 +70,8 @@ struct LocalWeb {
     () => this.pageAlive, (url: string) => /^http:\/\/127\.0\.0\.1:6791(?:\/|$)/.test(url));
   // 桌面卡片在 App 已打开时的请求：EntryAbility.onNewWant 递增，本页直接执行
   @StorageLink('openRequestTick') @Watch('onOpenRequestTick') private openRequestTick: number = 0;
+  // 外部深链（vitreus:// / obsidian://）里交给 Obsidian 自己处理的动作
+  @StorageLink('obsidianUriTick') @Watch('onObsidianUriTick') private obsidianUriTick: number = 0;
   @StorageLink('webDavVaultListRevision') @Watch('onWebDavVaultListChanged') private webDavVaultListRevision: number = 0;
   @StorageProp('miniEntering') private miniEntering: boolean = false;
   @State private lastBackTime: number = 0;
@@ -965,6 +967,16 @@ struct LocalWeb {
     if (this.pageAlive) { this.deliverPendingOpen(); }
   }
 
+  onObsidianUriTick(propName: string): void {
+    if (this.pageAlive) { this.deliverPendingObsidianUri(); }
+  }
+
+  private deliverPendingObsidianUri(): void {
+    if (!this.openDocumentReady) { return; }
+    const uri = takePendingObsidianUri();
+    if (uri !== '') { this.webController.runJavaScript(obsidianUriWhenReadyScript(uri)); }
+  }
+
   private deliverObsidianUri(url: string): void {
     console.info('[popup] deliver obsidian uri: ' + url.substring(0, 80));
     this.webController.runJavaScript(obsidianUriScript(url));
@@ -1157,6 +1169,7 @@ struct LocalWeb {
           this.onWebDavVaultListChanged();
           if (this.desktopWindow) { this.safeRun(desktopWebChrome(this.desktopWindowReserve)); }
           this.deliverPendingOpen();
+          this.deliverPendingObsidianUri();
           this.dismissAiPanel(); // A new Web document must not inherit an in-flight pairing request.
           this.injectObsidianInset();
           this.safeRun(themeFolderScript(VAULT_WINDOW_ORIGIN, true));

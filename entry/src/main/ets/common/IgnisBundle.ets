@@ -5,7 +5,7 @@ import { zlib, BusinessError } from '@kit.BasicServicesKit';
 // ignis bundle 构建号：每次重打 ignis-server.zip 必须同步改这里（否则已装设备不会重新解压）
 // v3=server app:// 代理修复；v4=shim 层 app:// 同源改写（双保险）；
 // v80=Vitreus 隐藏实例（vtHeadless）+ 渲染登记；v81=登记插件注册的文件后缀；v82=WebDAV 文件表可强制直列（fresh=1）；v83=vtHeadless=* 与 viewRegistry 后缀登记
-export const IGNIS_BUNDLE_VER: string = 'v111-0.9.0-mod.14';
+export const IGNIS_BUNDLE_VER: string = 'v118-0.9.0-mod.14';
 
 // 部署内嵌 ignis：版本戳与 IGNIS_BUNDLE_VER 不一致就清目录重新解压（主 App 启动页与速记/卡片冷启动共用；
 // 调用方用 BundleDeployment.run 串行化）。status 报告进度文字。

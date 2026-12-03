@@ -6,7 +6,7 @@
 <p align="center">在鸿蒙设备上使用 Obsidian</p>
 <p align="center">
   <img src="https://img.shields.io/badge/HarmonyOS-6.0.2%2B-blue" alt="HarmonyOS 6.0.2+" />
-  <img src="https://img.shields.io/badge/Version-1.5.2-purple" alt="1.5.2" />
+  <img src="https://img.shields.io/badge/Version-1.5.3-purple" alt="1.5.3" />
   <img src="https://img.shields.io/badge/license-AGPL--3.0-orange" alt="AGPL-3.0" />
 </p>
 
@@ -16,20 +16,21 @@ Vitreus 是非官方的 Obsidian 兼容运行环境，面向鸿蒙手机、平�
 
 [应用市场](https://appgallery.huawei.com/app/detail?id=com.vitreus.app) · [使用反馈](https://github.com/Linnnkkk/Vitreus-harmony/issues) · 官方 QQ 群 301503607 · [隐私政策](https://linnnkkk.github.io/Vitreus-harmony/privacy.html)
 
-本页对应 Vitreus 1.5.2。实际可下载版本以应用市场为准。
+本页对应 Vitreus 1.5.3。实际可下载版本以应用市场为准。
 
-## 1.5.2 更新
+## 1.5.3 更新
 
-### 新增公网访问（服务器模式）
+### 新增
 
-开启后生成一个自带 HTTPS 加密的外网地址，不在同一个 Wi-Fi 也能用浏览器打开笔记，登录用同一套账号密码，无需额外配置。悬浮按钮的功能面板里也能一键开关。
+- 删除的笔记会移到「Vitreus 回收站」文件夹，和笔记库放在一起，在文件管理里就能找到；保留 30 天，误删可以找回
+- 支持 `vitreus://` 和 `obsidian://` 链接，在其他 App 里点链接可以直接打开指定笔记
+- 鸿蒙 PC 和平板自由窗口会记住窗口大小和位置，每个笔记库各记各的
 
 ### 优化
 
-- 完善本地笔记副窗口功能
-- 还没有笔记库时，可以先登录 Obsidian
-- 鸿蒙 PC 沉浸式窗口支持从顶部拖动
-- 悬浮按钮优化
+- 公网访问更快、更稳定，修复公网访问时偶发闪退
+- 从文件管理等 App 拖进来的图片保留原文件名
+- 修复文件拖到笔记区域以外时，整个页面被替换的问题
 
 [历史更新与维护文档](docs/)
 
@@ -99,12 +100,12 @@ vitreus-ai pair
 
 ## 源码与构建
 
-本仓库包含 ArkTS 界面、原生 Node.js 嵌入层、内嵌服务 bundle 及电脑连接器。1.5.2 的内嵌服务包版本为 `v111-0.9.0-mod.14`。定制服务源码在 [Linnnkkk/ignis](https://github.com/Linnnkkk/ignis)。
+本仓库包含 ArkTS 界面、原生 Node.js 嵌入层、内嵌服务 bundle 及电脑连接器。1.5.3 的内嵌服务包版本为 `v118-0.9.0-mod.14`。定制服务源码在 [Linnnkkk/ignis](https://github.com/Linnnkkk/ignis)。
 
 完整商店构建需要单独提供会员购买模块、签名配置及证书。使用 DevEco Studio 和自己的签名材料。请勿提交用户组件、笔记库或凭据。
 
 - 应用源码见 `entry/src/main/ets/` 和 `entry/src/main/cpp/`。本地运行需要在 `entry/libs/arm64-v8a/` 放置 `libnode.so.137`。运行时附件见 [Releases](https://github.com/Linnnkkk/Vitreus-harmony/releases)。
-- 含公网访问的 ARM64 安装包还需要同目录的 `libvtunnel.so`。1.5.2 使用内嵌 cloudflared 2026.11.2。构建脚本需在 Mac 上运行，准备 DevEco 原生 SDK、满足上游 `go.mod` 的 Go，以及已执行 `go mod vendor` 的上游源码副本。脚本会修改提供的上游源码，传入可写的工作副本。运行 `bash tools/vtunnel/build-vtunnel.sh /absolute/path/to/cloudflared` 后，用 DevEco 打包并确认 HAP 内包含该库。构建细节见 [隧道库构建脚本](tools/vtunnel/build-vtunnel.sh)。
+- 含公网访问的 ARM64 安装包还需要同目录的 `libvtunnel.so`。1.5.3 使用内嵌 cloudflared 2026.11.2。构建脚本需在 Mac 上运行，准备 DevEco 原生 SDK、满足上游 `go.mod` 的 Go，以及已执行 `go mod vendor` 的上游源码副本。脚本会修改提供的上游源码，传入可写的工作副本。运行 `bash tools/vtunnel/build-vtunnel.sh /absolute/path/to/cloudflared` 后，用 DevEco 打包并确认 HAP 内包含该库。构建细节见 [隧道库构建脚本](tools/vtunnel/build-vtunnel.sh)。
 - [电脑连接器](tools/ai-connector/README.md)和[桌面卡片维护说明](docs/widgets.md)分别记录各自的运行与维护方式。
 
 ### 发版回归
